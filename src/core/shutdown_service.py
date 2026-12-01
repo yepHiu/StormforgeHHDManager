@@ -11,6 +11,8 @@ import time
 SERVICE_NAME = "JiFengZhiShutdownSvc"
 SERVICE_DISPLAY_NAME = "疾风知硬盘柜 关机停转服务"
 
+from src.core.disk_identity import validate_target_handle as _validate_target_handle
+
 
 def _load_shared_disk_snapshot():
     """读取 GUI 落盘的磁盘清单（服务进程里 WMI 枚举不可靠，用共享文件）。"""
@@ -49,30 +51,6 @@ def _refresh_disk_cache():
     except Exception as e:
         logging.warning(f"[Svc] 刷新磁盘缓存失败: {e}")
         return []
-
-
-def _validate_target_handle(handle, disk):
-    """Check the actual opened disk, before sending any modifying commands."""
-    import ctypes as C
-    from src.hal.win32_api import Win32API
-    handle = C.c_void_p(handle)
-    if Win32API.get_device_number(handle) != disk["index"]:
-        raise RuntimeError("磁盘编号已变化，拒绝操作")
-    query = (C.c_ubyte * 12)()
-    descriptor = (C.c_ubyte * 4096)()
-    ok, count, error = Win32API.device_io_control(
-        handle, 0x2D1400, C.byref(query), C.sizeof(query),
-        C.byref(descriptor), C.sizeof(descriptor))
-    raw = bytes(descriptor[:count])
-    if not ok or len(raw) < 36:
-        raise RuntimeError(f"无法核对磁盘身份: {error}")
-    offset = int.from_bytes(raw[24:28], "little")
-    if not 36 <= offset < len(raw):
-        raise RuntimeError("磁盘序列号描述符无效")
-    serial = raw[offset:].split(b"\0", 1)[0].decode("ascii", "replace")
-    normalize = lambda value: "".join(str(value).split()).upper()
-    if normalize(serial) != normalize(disk["serial_number"]) or raw[28] != 7:
-        raise RuntimeError("实际句柄序列号或 USB 总线与白名单目标不匹配")
 
 
 def _set_offline_handle(handle, offline):

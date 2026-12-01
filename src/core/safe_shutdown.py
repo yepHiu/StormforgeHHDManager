@@ -93,7 +93,10 @@ def park(monitor=None):
     """Park every explicitly whitelisted disk, stopping safely on first failure."""
     with exclusive():
         base = Path(get_base_path())
-        manifest = json.loads((base / 'shutdown_disks.json').read_text(encoding='utf-8'))
+        manifest_path = base / 'shutdown_disks.json'
+        if not manifest_path.exists():
+            return {'ok': False, 'error': '共享清单不存在或为空（GUI 未落盘 shutdown_disks.json）'}
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
         whitelist = set(manifest.get('managed_disk_whitelist') or [])
         armed = load_state().get('managed_disk_whitelist')
         if armed is not None and set(armed) != whitelist:
@@ -126,7 +129,7 @@ def park(monitor=None):
                 if snapshot['disk']['SerialNumber'].strip() != identity['serial']:
                     raise RuntimeError('磁盘身份变化，拒绝停转。')
                 roots = [str(v.get('DriveLetter') or '').upper() for v in snapshot['volumes']]
-                if program_drive in roots:
+                if program_drive and program_drive in roots:
                     raise RuntimeError('程序或关机日志位于目标盘，拒绝停转。')
 
                 def record(event, data, slot=row, ident=identity):

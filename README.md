@@ -119,8 +119,11 @@ python main.py
   桥接芯片对后续访问立即回 sense 3A/00（无介质），不会把盘唤醒。
 - **唤醒 = 解除黑名单**：深度休眠后按钮变为「唤醒并解除黑名单」，点击后发送 ATA IDLE
   唤醒并把盘移出黑名单，之后才能正常访问。
-- **空闲休眠时间**：通过 ATA `IDLE (0xE3)` / `SET FEATURES (0xEF)` 设置硬件级空闲休眠
-  倒计时（需硬盘固件支持）。
+- **空闲休眠时间**：软件自动休眠只在性能计数器证明该盘**已经一段时间没有 I/O** 后
+  才发送 `FLUSH CACHE + ATA SLEEP`；读不到计数器则**不会**自动休眠（默认「从不」）。
+  同时尽量下发硬件待机定时器（ATA `IDLE 0xE3`，失败再试 `STANDBY 0xE2`，
+  **不会**把 `IDLE IMMEDIATE 0xE1` 当作定时器）。USB 桥可能忽略硬件定时器，
+  因此软件空闲检测仍是兜底。
 - **Windows 休眠调整说明**：管理页常驻提示——Windows 不会自动停转 USB 硬盘柜中的硬盘，
   可在「控制面板 → 电源选项 → 更改计划设置 → 更改高级电源设置 → 硬盘 →
   在此时间后关闭硬盘」中把对应项设为 10-20 分钟（不要设为「从不」，否则 Windows 可能
@@ -131,15 +134,12 @@ python main.py
 当前版本采用与 Windows 原生“安全删除硬件”一致的策略，同时保留硬盘停转增强。
 
 - **当前策略**:
-  1. 用户在软件界面点击绿色 **“安全弹出设备”** 按钮。
-  2. 程序先识别当前物理磁盘对应的 Windows 设备实例 ID，并记录该磁盘关联的卷信息。
-  3. **策略 A（优先）**：Shell Eject 弹出卷——与 Windows 原生安全删除硬件相同路径。
-  4. **策略 B（备选）**：锁定并卸载卷（若卷被占用会报告具体占用程序），
-     然后沿设备父链调用 `CM_Request_Device_Eject` 移除设备节点。
-  5. 停转交给设备移除的 QUERYREMOVE 阶段完成（SafeRemovalPatcher 拦截
-     `DBT_DEVICEQUERYREMOVE`，在盘还转时发送停转命令）——**先卸载、后停转**，
-     避免“先 SLEEP 深睡再卸载”导致 I/O 挂起。
-  6. 程序将每一步写入 `operations.log`，便于分析“卡在哪一步”。
+  1. 推荐在本程序界面点击绿色 **“停转并安全弹出”** 按钮（先锁定/卸载卷、离线，再 ATA SLEEP）。
+  2. 从 Windows 托盘点「安全删除硬件」时，本程序会拦截 `DBT_DEVICEQUERYREMOVE` 并
+     **先否决一次**（`BCAST_QUERY_DENY`），待系统发出 QUERYREMOVEFAILED 后，
+     再走与界面按钮相同的「先卸载、后停转」事务。请不要在拦截未注册时直接拔线。
+  3. 若启动时未能注册该拦截，界面会提示改用程序内按钮，否则 Windows 可能在停转前移除设备。
+  4. 程序将每一步写入 `operations.log`，便于分析“卡在哪一步”。
 
 - **设计要点**:
   - 弹出前先冻结本程序对目标盘的一切访问（SMART 检测、重新枚举），
@@ -501,6 +501,18 @@ python main.py
 - [ ] 美化 Dashboard，显示硬盘温度曲线。
 - [ ] 实现系统托盘最小化、开机自启。
 - [ ] 使用 Nuitka 打包为 EXE。
+
+### 持续集成与发布 (CI/CD)
+
+- 推送到 `master` / `main` 或打开 Pull Request 时，GitHub Actions 会在 Ubuntu 上以离屏 Qt 运行 `tools/run_portable_tests.py`（Python 3.10 与 3.12）。这套测试不访问真实磁盘。
+- 本地同样可以跑（先安装 `requirements-ci.txt`）：
+
+```bash
+QT_QPA_PLATFORM=offscreen python tools/run_portable_tests.py
+```
+
+- 打 `v*` 标签，或手动触发 `Release` 工作流，会在 Windows 上按 `build.spec` 打包，并将 zip 作为构建产物上传；打标签时还会挂到 GitHub Release。
+- 打包需要仓库密钥 `REPORT_CLIENT_JSON`（仅含 `upload_url` 与 `token` 的 upload-only 配置）。`report_client.json` 与 `report_server.json` 不得提交进仓库。
 
 ---
 

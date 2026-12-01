@@ -3,10 +3,113 @@ import os
 import logging
 import sys
 import time
-import winreg
 import subprocess
 import shutil
 from src.utils.paths import get_base_path
+from src.utils.atomic_json import atomic_write_json
+from src.core.user_notices import (
+    SMART_DEFAULT_SECONDS,
+    clamp_sleep_timer_minutes,
+    clamp_smart_interval_seconds,
+)
+
+INVENTORY_INTERVAL_MAX = 3600
+
+
+def default_config():
+    return {
+        "intervals": {},
+        "sleep_timers": {},
+        "managed_disk_whitelist": [],
+        "autostart": False,
+        "shutdown_eject": True,
+        "safe_remove_spindown": True,
+        "eject_dismount_without_lock": True,
+        "device_inventory_interval_seconds": 120,
+        "reactivation_targets": [],
+        "slot_inventory": [],
+        "sleeping_disks": [],
+        "eject_quarantine": [],
+        "shutdown_counters": {},
+    }
+
+
+def _clean_string_list(value):
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    out = []
+    seen = set()
+    for item in value:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
+def sanitize_loaded_config(config, defaults=None):
+    """Coerce types and clamp bounds. Never invent a whitelist from bad data."""
+    base = default_config() if defaults is None else dict(defaults)
+    if not isinstance(config, dict):
+        return base
+    out = dict(base)
+    # Keep unknown keys (forward compatible) but sanitize known ones.
+    for key, value in config.items():
+        if key not in out:
+            out[key] = value
+
+    intervals = {}
+    raw_intervals = config.get("intervals", {})
+    if isinstance(raw_intervals, dict):
+        for key, value in raw_intervals.items():
+            name = str(key).strip()
+            if not name:
+                continue
+            intervals[name] = clamp_smart_interval_seconds(value)
+    out["intervals"] = intervals
+
+    sleep_timers = {}
+    raw_timers = config.get("sleep_timers", {})
+    if isinstance(raw_timers, dict):
+        for key, value in raw_timers.items():
+            name = str(key).strip()
+            if not name:
+                continue
+            sleep_timers[name] = clamp_sleep_timer_minutes(value)
+    out["sleep_timers"] = sleep_timers
+
+    out["managed_disk_whitelist"] = _clean_string_list(
+        config.get("managed_disk_whitelist", []))
+    out["sleeping_disks"] = _clean_string_list(config.get("sleeping_disks", []))
+    out["eject_quarantine"] = [s.upper() for s in _clean_string_list(
+        config.get("eject_quarantine", []))]
+
+    for flag in ("autostart", "shutdown_eject", "safe_remove_spindown",
+                 "eject_dismount_without_lock"):
+        if flag in config:
+            out[flag] = bool(config[flag])
+
+    try:
+        inventory = int(config.get("device_inventory_interval_seconds", 120))
+    except (TypeError, ValueError):
+        inventory = 120
+    out["device_inventory_interval_seconds"] = max(0, min(INVENTORY_INTERVAL_MAX, inventory))
+
+    targets = config.get("reactivation_targets", []) or []
+    out["reactivation_targets"] = [
+        e for e in targets if isinstance(e, dict) and e.get("instance_id")
+    ][:32]
+    slots = config.get("slot_inventory", []) or []
+    out["slot_inventory"] = [
+        e for e in slots if isinstance(e, dict) and e.get("slot_id")
+    ][:64]
+    counters = config.get("shutdown_counters", {}) or {}
+    out["shutdown_counters"] = counters if isinstance(counters, dict) else {}
+    return out
+
 
 class ConfigManager:
     _instance = None
@@ -39,55 +142,34 @@ class ConfigManager:
         self._initialized = True
         
     def _load_config(self):
-        default_config = {
-            "intervals": {}, # {serial: seconds}
-            "sleep_timers": {}, # {serial: minutes}
-            "managed_disk_whitelist": [],
-            "autostart": False,
-            "shutdown_eject": True,
-            "safe_remove_spindown": True,
-            # ReFS/exFAT 等文件系统不支持 FSCTL_LOCK_VOLUME：True 时按 Windows
-            # 资源管理器弹出的做法跳过锁定、直接卸载卷（否则弹出直接失败）。
-            "eject_dismount_without_lock": True,
-            # 物理盘清单的兜底轮询间隔（秒）。设备到达事件会立即触发重扫，
-            # 这个轮询只用于兜住"广播丢失/被事务跳过"的情况；0 = 只靠事件。
-            # 实测一次全量枚举约 0.44 秒、零句柄泄漏、无磁盘 I/O。
-            "device_inventory_interval_seconds": 120,
-            # 被安全弹出后"卸载掉的盘位桥节点"记录，供「重新识别盘位」精确恢复
-            # （弹出时 CM_Request_Device_EjectW 会卸载盘位的 USB 桥节点，
-            #  之后把盘插回同一盘位，Windows 不会自动重建它）
-            "reactivation_targets": [],
-            # 已知槽位清单（按槽位显示界面：槽位被卸载/空置时也要能看到并恢复）
-            "slot_inventory": []
-        }
+        defaults = default_config()
         if not os.path.exists(self.filename):
-            return default_config
+            return defaults
         try:
             with open(self.filename, 'r', encoding='utf-8') as f:
                 config = json.load(f)
-                # Ensure all default keys exist
-                for key, value in default_config.items():
-                    if key not in config:
-                        config[key] = value
-                return config
+            return sanitize_loaded_config(config, defaults)
         except Exception as e:
+            # Leave the on-disk file alone: a later save of in-memory defaults
+            # would wipe the whitelist. The caller gets safe defaults only.
             logging.error(f"Failed to load config: {e}")
-            return default_config
-            
+            return defaults
+
     def save_config(self):
         try:
-            with open(self.filename, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=2, ensure_ascii=False)
+            self.config = sanitize_loaded_config(self.config, default_config())
+            atomic_write_json(self.filename, self.config)
         except Exception as e:
             logging.error(f"Failed to save config: {e}")
 
     def get_disk_interval(self, serial):
-        return self.config.get("intervals", {}).get(serial, 86400)
-        
+        raw = self.config.get("intervals", {}).get(serial, SMART_DEFAULT_SECONDS)
+        return clamp_smart_interval_seconds(raw, SMART_DEFAULT_SECONDS)
+
     def set_disk_interval(self, serial, seconds):
         if "intervals" not in self.config:
             self.config["intervals"] = {}
-        self.config["intervals"][serial] = int(seconds)
+        self.config["intervals"][serial] = clamp_smart_interval_seconds(seconds)
         self.save_config()
 
     def get_sleeping_disks(self):
@@ -112,8 +194,9 @@ class ConfigManager:
         self.save_config()
 
     def get_sleep_timer(self, serial):
-        """获取硬盘休眠时间设置 (分钟)"""
-        return self.config.get("sleep_timers", {}).get(serial, 0) # 默认 0 (从不)
+        """获取硬盘休眠时间设置 (分钟)。默认 0（从不自动休眠）。"""
+        return clamp_sleep_timer_minutes(
+            self.config.get("sleep_timers", {}).get(serial, 0), 0)
 
     def get_shutdown_counters(self):
         """读取上次开机时记录的不安全关机计数基线。
@@ -131,7 +214,7 @@ class ConfigManager:
         """保存硬盘休眠时间设置"""
         if "sleep_timers" not in self.config:
             self.config["sleep_timers"] = {}
-        self.config["sleep_timers"][serial] = int(minutes)
+        self.config["sleep_timers"][serial] = clamp_sleep_timer_minutes(minutes, 0)
         self.save_config()
 
     def get_managed_disk_whitelist(self):
@@ -265,6 +348,7 @@ class ConfigManager:
         登录时自动启动且不需要 UAC 交互。
         """
         try:
+            import winreg
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             task_name = self.task_name
@@ -361,6 +445,7 @@ class ConfigManager:
         """检查自启动状态：优先计划任务，其次注册表（兼容旧版）"""
         is_enabled = False
         try:
+            import winreg
             # 1. 计划任务（当前方案）
             if self._task_exists():
                 is_enabled = True

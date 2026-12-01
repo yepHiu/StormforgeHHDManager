@@ -134,7 +134,8 @@ class ShutdownGuard:
             if serial and serial in already_stopped:
                 continue
             model = getattr(d, "model", None) or f"Disk{idx}"
-            targets.append((idx, model, serial))
+            pnp_id = getattr(d, "pnp_id", "") or ""
+            targets.append((idx, model, serial, pnp_id))
         return targets
 
     def prepare_all_disks(self, cached_disks, event_type="关机", budget_seconds=4.0):
@@ -160,15 +161,17 @@ class ShutdownGuard:
         results = []
         lock = threading.Lock()
 
-        def worker(disk_index, model, serial):
+        def worker(disk_index, model, serial, pnp_id=""):
             ok, msg, elapsed = False, "未执行", 0.0
             try:
                 # 1. 先刷文件系统缓存（不锁卷，避免干扰 Windows 关机流程）
-                flushed = DeviceManager.flush_volumes_for_disk(disk_index, timeout_seconds=1.5)
+                flushed = DeviceManager.flush_volumes_for_disk(
+                    disk_index, timeout_seconds=1.5, model=model, serial=serial,
+                    pnp_id=pnp_id, cached_disks=cached_disks)
                 # 2. ATA FLUSH CACHE + STANDBY IMMEDIATE
                 ok, msg, elapsed = DeviceManager.prepare_disk_for_shutdown(
-                    disk_index, model=model, serial=serial
-                )
+                    disk_index, model=model, serial=serial, pnp_id=pnp_id,
+                    cached_disks=cached_disks)
                 if flushed:
                     msg += f"，已刷卷 {','.join(flushed)}"
             except Exception as e:
@@ -181,10 +184,8 @@ class ShutdownGuard:
                 )
 
         threads = []
-        for disk_index, model, serial in targets:
-            t = threading.Thread(
-                target=worker, args=(disk_index, model, serial), daemon=True
-            )
+        for item in targets:
+            t = threading.Thread(target=worker, args=item, daemon=True)
             t.start()
             threads.append(t)
 
@@ -257,9 +258,10 @@ class ShutdownGuard:
                 "index": disk_index,
                 "model": model,
                 "serial": serial,
+                "pnp_id": pnp_id,
                 "volumes": by_disk.get(disk_index, []),
             }
-            for disk_index, model, serial in targets
+            for disk_index, model, serial, pnp_id in targets
         ]
         logging.info(
             f"[ShutdownGuard] {event_type}#{run_no}: 按立即休眠逻辑处理 "
@@ -275,10 +277,13 @@ class ShutdownGuard:
         started = time.time()
         msg = ""
         try:
-            from src.hal.asm_commander import ASMCommander
-            with ASMCommander(disk_index, model_hint=model, serial_hint=serial) as cmd:
-                ok = cmd.sleep_only()
-            msg = "ATA SLEEP 命令已接受" if ok else "ATA SLEEP 命令失败"
+            pnp_id = target.get("pnp_id") or ""
+            cached = None
+            if self.monitor_service is not None:
+                cached = getattr(self.monitor_service, "cached_disks", None)
+            ok, msg = DeviceManager.spin_down_disk(
+                disk_index, model=model, serial=serial, pnp_id=pnp_id,
+                cached_disks=cached)
 
             # 3) 移入本程序黑名单：监控与补丁从此不再访问它
             if ok and self.monitor_service is not None and serial:

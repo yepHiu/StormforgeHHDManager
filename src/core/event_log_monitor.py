@@ -1,4 +1,7 @@
-import win32evtlog
+try:
+    import win32evtlog
+except ImportError:  # non-Windows test hosts
+    win32evtlog = None
 import time
 
 class EventLogMonitor:
@@ -11,6 +14,8 @@ class EventLogMonitor:
 
     def check_new_errors(self):
         errors = []
+        if win32evtlog is None:
+            return errors
         try:
             hand = win32evtlog.OpenEventLog(self.server, self.log_type)
             flags = win32evtlog.EVENTLOG_BACKWARDS_READ | win32evtlog.EVENTLOG_SEQUENTIAL_READ

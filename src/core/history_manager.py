@@ -3,6 +3,7 @@ import os
 import logging
 import time
 from src.utils.paths import get_base_path
+from src.utils.atomic_json import atomic_write_json
 
 class HistoryManager:
     def __init__(self, filename="smart_history.json"):
@@ -21,8 +22,7 @@ class HistoryManager:
             
     def save_history(self):
         try:
-            with open(self.filename, 'w', encoding='utf-8') as f:
-                json.dump(self.history, f, indent=2, ensure_ascii=False)
+            atomic_write_json(self.filename, self.history)
         except Exception as e:
             logging.error(f"Failed to save history: {e}")
 
