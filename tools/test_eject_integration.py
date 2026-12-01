@@ -76,9 +76,16 @@ class NativeTests(unittest.TestCase):
 
 class ServiceTests(unittest.TestCase):
     def monitor(self):
+        from src.core.disk_whitelist import disk_id
+        allowed = {disk_id(dict(index=4, pnp_id="USB-E", serial="bridge-E"))}
         m = SimpleNamespace(scan_lock=threading.RLock(), shutdown_mode=False,
                             eject_quarantine=set(), mark_disk_ejected=lambda *a: None,
-                            config_manager=SimpleNamespace(config={}, save_config=lambda: None))
+                            mark_slot_failed=lambda *a: None,
+                            remember_reactivation_target=lambda *a: None,
+                            config_manager=SimpleNamespace(
+                                config={}, save_config=lambda: None,
+                                get_managed_disk_whitelist=lambda: allowed,
+                                get_eject_dismount_without_lock=lambda: True))
         m.quarantine_eject = lambda pnp: m.eject_quarantine.add(pnp.upper())
         return m
 
@@ -155,8 +162,9 @@ class GuiTests(unittest.TestCase):
         requests = []
         ui = SimpleNamespace(_eject_active=None, current_disk_index=3,
             current_disk_serial="ATA-REAL-SERIAL",
+            current_disk_managed=True,
             monitor_service=SimpleNamespace(cached_disks=[SimpleNamespace(index=3,
-                model="ASMT", serial_number="BRIDGE-SERIAL", pnp_id="USB-PNP")]),
+                model="ASMT", serial_number="BRIDGE-SERIAL", pnp_id="USB-PNP", is_removable=True)]),
             _start_eject=requests.append)
         with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
             MainWindow.on_eject_clicked(ui)

@@ -1,9 +1,7 @@
-import wmi
 import logging
 import os
 import time
 from src.hal.win32_api import Win32API
-from src.core.device_renamer import DeviceRenamer
 
 class DiskInfo:
     def __init__(self, device_id, model, serial_number, index, interface_type=None, is_removable=False, pnp_id=None):
@@ -20,16 +18,31 @@ class DiskInfo:
 
 class DeviceManager:
     @staticmethod
-    def is_managed_disk(disk_index):
-        """Fail closed: privileged ATA actions require explicit whitelist membership."""
+    def is_managed_disk(disk_index, cached_disks=None, expected_serial=None,
+                        expected_pnp=None, handle=None, read_identity=None):
+        """Fail closed: privileged ATA actions require explicit whitelist membership.
+
+        Uses the monitor inventory cache and, when a handle is provided, the
+        identity of the *opened* device. Does not re-enumerate WMI (hotplug can
+        reuse PhysicalDrive indexes).
+        """
         try:
             from src.core.config_manager import ConfigManager
-            from src.core.disk_whitelist import disk_id, is_external_disk
+            from src.core.disk_identity import is_managed_from_cache, validate_target_handle
             allowed = ConfigManager().get_managed_disk_whitelist()
             if not allowed:
                 return False
-            return any(d.index == disk_index and is_external_disk(d) and disk_id(d) in allowed
-                       for d in DeviceManager.get_physical_disks(allowlist=allowed))
+            if cached_disks is None:
+                logging.warning("白名单核对缺少设备缓存，拒绝操作磁盘 %s", disk_index)
+                return False
+            disk = is_managed_from_cache(
+                disk_index, cached_disks, allowed,
+                expected_serial=expected_serial, expected_pnp=expected_pnp)
+            if disk is None:
+                return False
+            if handle is not None:
+                validate_target_handle(handle, disk, read_identity=read_identity)
+            return True
         except Exception as exc:
             logging.warning("白名单核对失败，拒绝操作磁盘 %s: %s", disk_index, exc)
             return False
@@ -38,6 +51,8 @@ class DeviceManager:
     def get_physical_disks(allowlist=None):
         disks = []
         try:
+            import wmi
+            from src.core.device_renamer import DeviceRenamer
             c = wmi.WMI()
             # 获取物理磁盘映射 (Index -> PNP ID)
             device_map = DeviceRenamer.get_device_map()
@@ -132,6 +147,7 @@ class DeviceManager:
         """获取指定物理磁盘上的所有卷（盘符）"""
         volumes = []
         try:
+            import wmi
             c = wmi.WMI()
             # 建立物理磁盘 -> 分区 -> 逻辑磁盘 的关联
             for drive in c.Win32_DiskDrive(Index=disk_index):
@@ -148,41 +164,92 @@ class DeviceManager:
                 pass
         return volumes
 
+
     @staticmethod
-    def spin_down_disk(disk_index, model=None, serial=None):
+    def _require_managed_target(disk_index, model=None, serial=None, pnp_id=None,
+                                cached_disks=None):
+        """Resolve a cached, whitelisted external disk. Fail closed."""
+        from src.core.config_manager import ConfigManager
+        from src.core.disk_identity import is_managed_from_cache, as_disk_dict
+        allowed = ConfigManager().get_managed_disk_whitelist()
+        if not allowed:
+            return None, "磁盘不在管理白名单中，已拒绝命令"
+        disks = cached_disks
+        if disks is None:
+            return None, "缺少设备缓存，已拒绝按磁盘号操作（热插拔后编号可能变化）"
+        disk = is_managed_from_cache(
+            disk_index, disks, allowed,
+            expected_serial=serial, expected_pnp=pnp_id)
+        if disk is None:
+            return None, "磁盘不在管理白名单中或身份与缓存不一致，已拒绝命令"
+        info = as_disk_dict(disk)
+        if model and not info.get("model"):
+            info["model"] = model
+        return info, ""
+
+    @staticmethod
+    def _open_validated_commander(target, read_identity=None):
+        from src.hal.asm_commander import ASMCommander
+        from src.core.disk_identity import validate_target_handle
+        cmd = ASMCommander(
+            target["index"],
+            model_hint=target.get("model"),
+            serial_hint=target.get("serial_number"),
+        )
+        cmd.__enter__()
+        if not cmd.handle:
+            cmd.__exit__(None, None, None)
+            raise RuntimeError("无法打开目标磁盘")
+        try:
+            validate_target_handle(cmd.handle, target, read_identity=read_identity)
+        except Exception:
+            cmd.__exit__(None, None, None)
+            raise
+        return cmd
+
+    @staticmethod
+    def spin_down_disk(disk_index, model=None, serial=None, pnp_id=None,
+                       cached_disks=None, read_identity=None):
         """发送 FLUSH CACHE + SLEEP 停转命令（不发送 TUR 验证，避免唤醒已休眠的盘）"""
         logging.info(f"正在尝试让磁盘 {disk_index} 进入休眠...")
-        if not DeviceManager.is_managed_disk(disk_index):
-            return False, "磁盘不在管理白名单中，已拒绝休眠命令"
+        target, error = DeviceManager._require_managed_target(
+            disk_index, model, serial, pnp_id, cached_disks)
+        if target is None:
+            return False, error
         try:
-            from src.hal.asm_commander import ASMCommander
-            with ASMCommander(disk_index, model_hint=model, serial_hint=serial) as cmd:
+            cmd = DeviceManager._open_validated_commander(target, read_identity=read_identity)
+            try:
                 if cmd.sleep():
                     logging.info(f"磁盘 {disk_index} SLEEP 命令已发送（桥已接受 FLUSH CACHE + SLEEP）")
                     return True, "硬盘休眠命令已发送"
-                else:
-                    logging.warning(f"磁盘 {disk_index} 休眠命令发送失败")
-                    return False, "休眠命令发送失败"
+                logging.warning(f"磁盘 {disk_index} 休眠命令发送失败")
+                return False, "休眠命令发送失败"
+            finally:
+                cmd.__exit__(None, None, None)
         except Exception as e:
             logging.error(f"磁盘 {disk_index} 休眠操作发生异常: {e}")
             return False, f"操作异常: {e}"
 
     @staticmethod
-    def set_standby_timer(disk_index, minutes, model=None, serial=None):
-        """设置硬盘的自动休眠时间"""
+    def set_standby_timer(disk_index, minutes, model=None, serial=None,
+                          pnp_id=None, cached_disks=None, read_identity=None):
+        """Set the hardware ATA standby timer (IDLE 0xE3 / STANDBY 0xE2)."""
         try:
-            if not DeviceManager.is_managed_disk(disk_index):
-                return False, "磁盘不在管理白名单中，已拒绝修改"
+            target, error = DeviceManager._require_managed_target(
+                disk_index, model, serial, pnp_id, cached_disks)
+            if target is None:
+                return False, error
             minutes = int(minutes)
-            logging.info(f"正在尝试设置磁盘 {disk_index} 的休眠时间为 {minutes} 分钟...")
-            from src.hal.asm_commander import ASMCommander
-            with ASMCommander(disk_index, model_hint=model, serial_hint=serial) as cmd:
+            logging.info(f"正在尝试设置磁盘 {disk_index} 的硬件待机时间为 {minutes} 分钟...")
+            cmd = DeviceManager._open_validated_commander(target, read_identity=read_identity)
+            try:
                 if cmd.set_standby_timer(minutes):
-                    logging.info(f"磁盘 {disk_index} 休眠时间设置成功")
-                    return True, f"休眠时间已设置为 {minutes} 分钟"
-                else:
-                    logging.warning(f"磁盘 {disk_index} 休眠时间设置失败")
-                    return False, "设置失败，该硬盘可能不支持此命令"
+                    logging.info(f"磁盘 {disk_index} 硬件待机时间设置成功")
+                    return True, f"硬件待机时间已设置为 {minutes} 分钟"
+                logging.warning(f"磁盘 {disk_index} 硬件待机时间设置失败")
+                return False, "设置失败，该硬盘或桥接芯片可能不支持此命令"
+            finally:
+                cmd.__exit__(None, None, None)
         except Exception as e:
             logging.error(f"磁盘 {disk_index} 设置休眠时间发生异常: {e}")
             return False, f"操作异常: {e}"
@@ -210,22 +277,21 @@ class DeviceManager:
             monitor_service.removal_pending.clear()
 
     @staticmethod
-    def deep_sleep_disk(disk_index, model=None, serial=None):
-        """深度休眠：FLUSH CACHE → ATA SLEEP(0xE6)。
-
-        与“立即休眠硬盘”按钮完全相同的机制：SLEEP 后盘进入最低功耗，
-        不响应任何程序（桥接芯片会对后续访问立即回 3A/00 无介质，不会唤醒盘），
-        直到重新上电。这正是关机场景要的“黑名单”：不需要卸载卷、不需要锁卷，
-        被程序占用也不影响休眠。
-        """
+    def deep_sleep_disk(disk_index, model=None, serial=None, pnp_id=None,
+                        cached_disks=None, read_identity=None):
+        """深度休眠：FLUSH CACHE → ATA SLEEP(0xE6)。"""
         started_at = time.perf_counter()
-        if not DeviceManager.is_managed_disk(disk_index):
-            return False, "磁盘不在管理白名单中，已拒绝休眠命令", 0.0
+        target, error = DeviceManager._require_managed_target(
+            disk_index, model, serial, pnp_id, cached_disks)
+        if target is None:
+            return False, error, 0.0
         try:
-            from src.hal.asm_commander import ASMCommander
-            with ASMCommander(disk_index, model_hint=model, serial_hint=serial) as cmd:
+            cmd = DeviceManager._open_validated_commander(target, read_identity=read_identity)
+            try:
                 flush_ok = cmd.flush_cache(timeout=3)
                 sleep_ok = cmd.sleep()
+            finally:
+                cmd.__exit__(None, None, None)
             elapsed = time.perf_counter() - started_at
             if sleep_ok:
                 return True, f"已深睡(FLUSH={'OK' if flush_ok else 'FAIL'})", elapsed
@@ -236,13 +302,16 @@ class DeviceManager:
             return False, f"异常: {e}", elapsed
 
     @staticmethod
-    def flush_volumes_for_disk(disk_index, timeout_seconds=2.0):
+    def flush_volumes_for_disk(disk_index, timeout_seconds=2.0, model=None,
+                               serial=None, pnp_id=None, cached_disks=None):
         """关机前把该盘所有卷的文件系统缓存刷到盘上（FlushFileBuffers）。
 
         只做 flush，不 lock/dismount：关机流程中锁卷会干扰 Windows 自己的卸载流程。
         """
-        if not DeviceManager.is_managed_disk(disk_index):
-            logging.info("跳过非白名单磁盘 %s 的卷缓存刷新", disk_index)
+        target, error = DeviceManager._require_managed_target(
+            disk_index, model, serial, pnp_id, cached_disks)
+        if target is None:
+            logging.info("跳过非白名单磁盘 %s 的卷缓存刷新: %s", disk_index, error)
             return []
         deadline = time.perf_counter() + timeout_seconds
         flushed = []
@@ -273,7 +342,8 @@ class DeviceManager:
         return flushed
 
     @staticmethod
-    def prepare_disk_for_shutdown(disk_index, model=None, serial=None, verify=False):
+    def prepare_disk_for_shutdown(disk_index, model=None, serial=None, verify=False,
+                                  pnp_id=None, cached_disks=None, read_identity=None):
         """关机/系统休眠前的停转：FLUSH CACHE → STANDBY IMMEDIATE。
 
         与“立即休眠硬盘”按钮不同，这里**绝不使用 ATA SLEEP**，因为关机流程后面
@@ -288,28 +358,35 @@ class DeviceManager:
         探测结果只写日志，用于事后判断策略是否真的生效。
         """
         started_at = time.perf_counter()
-        if not DeviceManager.is_managed_disk(disk_index):
-            return False, "磁盘不在管理白名单中，已拒绝关机停转命令", 0.0
+        target, error = DeviceManager._require_managed_target(
+            disk_index, model, serial, pnp_id, cached_disks)
+        if target is None:
+            return False, error, 0.0
         try:
-            from src.hal.asm_commander import ASMCommander
-            with ASMCommander(disk_index, model_hint=model, serial_hint=serial) as cmd:
+            cmd = DeviceManager._open_validated_commander(target, read_identity=read_identity)
+            try:
                 flush_ok = cmd.flush_cache(timeout=3)
                 standby_ok = cmd.standby_immediate(timeout=5)
-
+                verify_msg = None
                 if standby_ok and verify:
                     time.sleep(1.0)
                     still_ready = cmd.is_responding()
-                    elapsed = time.perf_counter() - started_at
                     if still_ready:
-                        msg = (f"STANDBY 已被桥接受，但 1 秒后 TUR 仍有响应 → "
-                               f"盘可能仍在旋转（桥可能未传递停转命令）")
-                        logging.warning(f"磁盘 {disk_index} 停转校验: {msg}")
-                        return True, msg + f"(FLUSH={'OK' if flush_ok else 'FAIL'})", elapsed
-                    msg = "已确认停转(FLUSH=%s, TUR 无响应)" % ("OK" if flush_ok else "FAIL")
-                    logging.info(f"磁盘 {disk_index} 停转校验: {msg}")
-                    return True, msg, elapsed
-
+                        verify_msg = (
+                            "STANDBY 已被桥接受，但 1 秒后 TUR 仍有响应 → "
+                            "盘可能仍在旋转（桥可能未传递停转命令）"
+                            f"(FLUSH={'OK' if flush_ok else 'FAIL'})"
+                        )
+                        logging.warning(f"磁盘 {disk_index} 停转校验: {verify_msg}")
+                    else:
+                        verify_msg = "已确认停转(FLUSH=%s, TUR 无响应)" % (
+                            "OK" if flush_ok else "FAIL")
+                        logging.info(f"磁盘 {disk_index} 停转校验: {verify_msg}")
+            finally:
+                cmd.__exit__(None, None, None)
             elapsed = time.perf_counter() - started_at
+            if standby_ok and verify_msg:
+                return True, verify_msg, elapsed
             if standby_ok:
                 return True, f"已停转(FLUSH={'OK' if flush_ok else 'FAIL'})", elapsed
             return False, "STANDBY IMMEDIATE 失败", elapsed

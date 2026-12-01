@@ -1,0 +1,5 @@
+# Dependencies for portable (non-hardware) tests on Linux CI.
+# Do not install requirements.txt in this job: pywin32, wmi, and Nuitka are
+# Windows/packaging-only and will fail on Ubuntu runners.
+PySide6
+requests

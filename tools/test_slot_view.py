@@ -265,8 +265,8 @@ class UiWiringStaticTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.text = (Path(__file__).resolve().parents[1]
-                    / "src" / "ui" / "main_window.py").read_text(encoding="utf-8")
+        ui_dir = Path(__file__).resolve().parents[1] / "src" / "ui"
+        cls.text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(ui_dir.glob("*.py")))
 
     def test_reactivate_button_added_to_exactly_one_layout(self):
         self.assertEqual(self.text.count("addWidget(self.reactivate_btn)"), 1)
@@ -286,7 +286,7 @@ class UiWiringStaticTests(unittest.TestCase):
     def test_placeholder_row_has_inline_action(self):
         """未在位槽位行内必须自带「恢复槽位」按钮（不用先选中再去右边找）。"""
         self.assertIn("_reactivate_slot_from_row", self.text)
-        self.assertIn('slot_action = QPushButton("恢复槽位")', self.text)
+        self.assertIn('QPushButton("恢复槽位")', self.text)
 
     def test_global_button_named_all_slots(self):
         self.assertIn("重新识别全部槽位", self.text)

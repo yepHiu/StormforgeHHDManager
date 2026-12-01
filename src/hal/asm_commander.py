@@ -48,6 +48,35 @@ def describe_not_ready_sense(sense):
     return False, ""
 
 
+# SMART / IDENTIFY must not use the 15s default: a missing bay would stall a scan.
+SMART_COMMAND_TIMEOUT = 6
+# Preferred SAT/ATA method cache: {drive_index: method_name}
+_sat_method_cache = {}
+
+
+def get_cached_sat_method(drive_index):
+    return _sat_method_cache.get(drive_index)
+
+
+def set_cached_sat_method(drive_index, method):
+    if drive_index is None or not method:
+        return
+    _sat_method_cache[drive_index] = method
+
+
+def clear_sat_method_cache():
+    _sat_method_cache.clear()
+
+
+def _order_methods(preferred, methods):
+    """methods: list of (name, callable). Preferred name is tried first."""
+    if not preferred:
+        return list(methods)
+    head = [m for m in methods if m[0] == preferred]
+    tail = [m for m in methods if m[0] != preferred]
+    return head + tail
+
+
 class ASMCommander:
     def __init__(self, drive_index, model_hint=None, serial_hint=None, existing_handle=None):
         self.drive_index = drive_index
@@ -258,7 +287,7 @@ class ASMCommander:
             
         return True, bytes_returned
     
-    def send_ata_pass_through(self, feature, sector_count, lba_low, lba_mid, lba_high, command, data_buffer=None):
+    def send_ata_pass_through(self, feature, sector_count, lba_low, lba_mid, lba_high, command, data_buffer=None, timeout=SMART_COMMAND_TIMEOUT):
         """Send ATA command using IOCTL_ATA_PASS_THROUGH (No SCSI Translation)"""
         if not self.handle:
             return False, 0
@@ -267,7 +296,7 @@ class ASMCommander:
         apt = apt_buff.apt
         apt.Length = ctypes.sizeof(ATA_PASS_THROUGH_EX)
         apt.AtaFlags = ATA_FLAGS_DRDY_REQUIRED | ATA_FLAGS_DATA_IN
-        apt.TimeOutValue = 15
+        apt.TimeOutValue = timeout
         
         # ATA Task File
         apt.PreviousTaskFile[0] = 0 # Feature / Error
@@ -321,37 +350,37 @@ class ASMCommander:
     def identify_device(self):
         """Read 512 bytes of IDENTIFY DEVICE data using SAT"""
         buffer = (ctypes.c_ubyte * 512)()
-        
-        # Attempt 1: ATA PASS-THROUGH (16)
-        cdb = [0] * 16
-        cdb[0] = 0x85 # ATA PASS-THROUGH (16)
-        cdb[1] = (4 << 1) # PROTOCOL=4 (PIO Data-In)
-        cdb[2] = 0x0A # CK_COND=0, T_DIR=1, BYTE_BLOCK=0, T_LENGTH=2
-        cdb[6] = 0x01 # Sector Count
-        cdb[14] = 0xEC # Command - IDENTIFY DEVICE
+        timeout = SMART_COMMAND_TIMEOUT
 
-        success, _ = self.send_scsi_command(cdb, buffer, SCSI_IOCTL_DATA_IN)
-        if success:
-            return bytes(buffer)
-            
-        # Attempt 2: ATA PASS-THROUGH (12)
-        cdb12 = [0] * 12
-        cdb12[0] = 0xA1
-        cdb12[1] = (4 << 1)
-        cdb12[2] = 0x0A
-        cdb12[4] = 0x01
-        cdb12[9] = 0xEC
-        
-        success, _ = self.send_scsi_command(cdb12, buffer, SCSI_IOCTL_DATA_IN)
-        if success:
-            return bytes(buffer)
-            
-        # Attempt 3: IOCTL_ATA_PASS_THROUGH
-        # Feature=0, SectorCount=1, LBA_Low=0, LBA_Mid=0, LBA_High=0, Command=0xEC
-        success, _ = self.send_ata_pass_through(0, 0x01, 0, 0, 0, 0xEC, buffer)
-        if success:
-            return bytes(buffer)
+        def sat16():
+            cdb = [0] * 16
+            cdb[0] = 0x85
+            cdb[1] = (4 << 1)
+            cdb[2] = 0x0A
+            cdb[6] = 0x01
+            cdb[14] = 0xEC
+            return self.send_scsi_command(cdb, buffer, SCSI_IOCTL_DATA_IN, timeout=timeout)
 
+        def sat12():
+            cdb12 = [0] * 12
+            cdb12[0] = 0xA1
+            cdb12[1] = (4 << 1)
+            cdb12[2] = 0x0A
+            cdb12[4] = 0x01
+            cdb12[9] = 0xEC
+            return self.send_scsi_command(cdb12, buffer, SCSI_IOCTL_DATA_IN, timeout=timeout)
+
+        def ata():
+            return self.send_ata_pass_through(0, 0x01, 0, 0, 0, 0xEC, buffer, timeout=timeout)
+
+        methods = _order_methods(get_cached_sat_method(self.drive_index), [
+            ("sat16", sat16), ("sat12", sat12), ("ata", ata),
+        ])
+        for name, fn in methods:
+            success, _ = fn()
+            if success:
+                set_cached_sat_method(self.drive_index, name)
+                return bytes(buffer)
         return None
 
     @staticmethod
@@ -382,83 +411,70 @@ class ASMCommander:
         return model, serial
 
     def get_smart_data(self):
-        """Read 512 bytes of SMART data using SAT (SCSI ATA Translation) or ATA Pass-Through"""
+        """Read 512 bytes of SMART data using SAT or ATA Pass-Through."""
         buffer = (ctypes.c_ubyte * 512)()
-        
-        # --- Method 1: SAT-16 (SCSI ATA PASS-THROUGH 16) ---
-        # SMART READ DATA: Command=B0, Feature=D0, LBA Mid=4F, LBA High=C2
-        cdb16 = [0] * 16
-        cdb16[0] = 0x85 # ATA PASS-THROUGH (16)
-        cdb16[1] = (4 << 1) # PROTOCOL=4 (PIO Data-In)
-        cdb16[2] = 0x2E # CK_COND=1, T_DIR=1, BYTE_BLOCK=1, T_LENGTH=2
-        cdb16[4] = 0xD0 # Features (7:0)
-        cdb16[6] = 0x01 # Sector Count (7:0)
-        cdb16[8] = 0x00 # LBA Low (7:0)
-        cdb16[10] = 0x4F # LBA Mid (15:8) - Cylinder Low
-        cdb16[12] = 0xC2 # LBA High (23:16) - Cylinder High
-        cdb16[14] = 0xB0 # Command - SMART
+        timeout = SMART_COMMAND_TIMEOUT
 
-        success, _ = self.send_scsi_command(cdb16, buffer, SCSI_IOCTL_DATA_IN)
-        if success:
-            return bytes(buffer)
-            
-        logging.warning(f"Drive {self.drive_index}: SAT-16 SMART query failed, trying SAT-12...")
+        def sat16():
+            cdb16 = [0] * 16
+            cdb16[0] = 0x85
+            cdb16[1] = (4 << 1)
+            cdb16[2] = 0x2E
+            cdb16[4] = 0xD0
+            cdb16[6] = 0x01
+            cdb16[10] = 0x4F
+            cdb16[12] = 0xC2
+            cdb16[14] = 0xB0
+            return self.send_scsi_command(cdb16, buffer, SCSI_IOCTL_DATA_IN, timeout=timeout)
 
-        # --- Method 2: SAT-12 (SCSI ATA PASS-THROUGH 12) ---
-        cdb12 = [0] * 12
-        cdb12[0] = 0xA1 # ATA PASS-THROUGH (12)
-        cdb12[1] = (4 << 1) # PROTOCOL=4 (PIO Data-In)
-        cdb12[2] = 0x2E # CK_COND=1, T_DIR=1, BYTE_BLOCK=1, T_LENGTH=2
-        cdb12[3] = 0xD0 # Features
-        cdb12[4] = 0x01 # Sector Count
-        cdb12[5] = 0x00 # LBA Low
-        cdb12[6] = 0x4F # LBA Mid
-        cdb12[7] = 0xC2 # LBA High
-        cdb12[9] = 0xB0 # Command - SMART
-        
-        success, _ = self.send_scsi_command(cdb12, buffer, SCSI_IOCTL_DATA_IN)
-        if success:
-            return bytes(buffer)
+        def sat12():
+            cdb12 = [0] * 12
+            cdb12[0] = 0xA1
+            cdb12[1] = (4 << 1)
+            cdb12[2] = 0x2E
+            cdb12[3] = 0xD0
+            cdb12[4] = 0x01
+            cdb12[6] = 0x4F
+            cdb12[7] = 0xC2
+            cdb12[9] = 0xB0
+            return self.send_scsi_command(cdb12, buffer, SCSI_IOCTL_DATA_IN, timeout=timeout)
 
-        logging.warning(f"Drive {self.drive_index}: SAT-12 SMART query failed, trying IOCTL_ATA_PASS_THROUGH...")
+        def ata():
+            return self.send_ata_pass_through(
+                0xD0, 0x01, 0, 0x4F, 0xC2, 0xB0, buffer, timeout=timeout)
 
-        # --- Method 3: IOCTL_ATA_PASS_THROUGH (Direct ATA) ---
-        # Feature=0xD0, SectorCount=1, LBA_Low=0, LBA_Mid=0x4F, LBA_High=0xC2, Command=0xB0
-        success, _ = self.send_ata_pass_through(0xD0, 0x01, 0, 0x4F, 0xC2, 0xB0, buffer)
-        if success:
-            return bytes(buffer)
-            
+        def wmi():
+            # Last resort; may not work on USB SAT bridges. Identify first.
+            try:
+                identify_data = self.identify_device()
+                model, serial = self.parse_identify_data(identify_data)
+                if not serial:
+                    model = self.model_hint
+                    serial = self.serial_hint
+                if not serial:
+                    return False, 0
+                import wmi
+                c = wmi.WMI(namespace="root/wmi")
+                for drive in c.MSStorageDriver_ATASmartData():
+                    instance_name = drive.InstanceName.upper()
+                    if serial.upper() in instance_name or (model and model.upper()[:10] in instance_name):
+                        logging.info(f"Drive {self.drive_index}: Found matching WMI SMART data for {serial}")
+                        data = bytes(drive.VendorSpecific)
+                        buffer[:len(data)] = data[:512]
+                        return True, len(data)
+            except Exception as e:
+                logging.warning(f"Drive {self.drive_index}: WMI SMART fallback failed: {e}")
+            return False, 0
+
+        methods = _order_methods(get_cached_sat_method(self.drive_index), [
+            ("sat16", sat16), ("sat12", sat12), ("ata", ata), ("wmi", wmi),
+        ])
+        for name, fn in methods:
+            success, _ = fn()
+            if success:
+                set_cached_sat_method(self.drive_index, name)
+                return bytes(buffer)
         logging.error(f"Drive {self.drive_index}: All SMART query methods failed.")
-        
-        # --- Method 4: WMI Fallback (Final Attempt) ---
-        try:
-            # First, get model/serial to match WMI
-            identify_data = self.identify_device()
-            model, serial = self.parse_identify_data(identify_data)
-            
-            # Use hints if IDENTIFY failed
-            if not serial:
-                model = self.model_hint
-                serial = self.serial_hint
-                
-            if not serial:
-                return None
-                
-            import wmi
-            c = wmi.WMI(namespace="root/wmi")
-            # WMI SMART data
-            for drive in c.MSStorageDriver_ATASmartData():
-                # InstanceName contains Model and Serial often
-                # Example: IDE\DiskWDC_WD10JPVX-22JC3T0_____________________1.04____\4&30030022&0&0.0.0_0
-                instance_name = drive.InstanceName.upper()
-                if serial.upper() in instance_name or (model and model.upper()[:10] in instance_name):
-                    logging.info(f"Drive {self.drive_index}: Found matching WMI SMART data for {serial}")
-                    return bytes(drive.VendorSpecific)
-        except Exception as e:
-            logging.warning(f"Drive {self.drive_index}: WMI SMART fallback failed: {e}")
-            import traceback
-            logging.debug(traceback.format_exc())
-            
         return None
 
     def spin_down(self):
@@ -620,7 +636,7 @@ class ASMCommander:
 
     def set_standby_timer(self, minutes):
         """
-        Set ATA Standby Timer using IDLE (0xE1) command via SAT.
+        Set ATA Standby Timer using IDLE (0xE3) or STANDBY (0xE2), never 0xE1.
         minutes: 0 to 60. 0 means disabled.
         """
         if not self.handle:
@@ -638,14 +654,25 @@ class ASMCommander:
         else:
             count = 242 # Cap at 60 mins for this UI
 
-        # ATA IDLE command (0xE1)
-        cdb16 = [0] * 16
-        cdb16[0] = 0x85 # ATA PASS-THROUGH (16)
-        cdb16[1] = (3 << 1) # PROTOCOL=3 (Non-data)
-        cdb16[2] = 0x00 # CK_COND=0, T_DIR=0, T_LENGTH=0
-        cdb16[6] = count # Sector Count (7:0) - Timer value
-        cdb16[14] = 0xE1 # Command - IDLE
-        
-        logging.info(f"Drive {self.drive_index}: Sending ATA IDLE (Set Standby Timer to {minutes} min, count={count})...")
-        success, _ = self.send_scsi_command(cdb16, None, data_direction=SCSI_IOCTL_DATA_OUT)
-        return success
+        # ATA IDLE (0xE3) with a sector-count timer; never IDLE IMMEDIATE (0xE1).
+        # 0xE1 is only for wake (see idle()). Fallback: STANDBY (0xE2) with the
+        # same timer encoding if the drive/bridge rejects 0xE3.
+        def _send_timer(opcode):
+            cdb16 = [0] * 16
+            cdb16[0] = 0x85  # ATA PASS-THROUGH (16)
+            cdb16[1] = (3 << 1)  # PROTOCOL=3 (Non-data)
+            cdb16[2] = 0x00
+            cdb16[6] = count
+            cdb16[14] = opcode
+            logging.info(
+                f"Drive {self.drive_index}: Sending ATA timer command "
+                f"0x{opcode:02X} (minutes={minutes}, count={count})...")
+            success, _ = self.send_scsi_command(
+                cdb16, None, data_direction=SCSI_IOCTL_DATA_OUT, timeout=6)
+            return success
+
+        if _send_timer(0xE3):
+            return True
+        logging.warning(
+            f"Drive {self.drive_index}: ATA IDLE (0xE3) timer failed, trying STANDBY (0xE2)")
+        return _send_timer(0xE2)

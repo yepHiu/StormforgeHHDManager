@@ -79,20 +79,44 @@ class SafeShutdownTests(unittest.TestCase):
             self.assertEqual(safe.load_state()['phase'], 'sleep_dispatch')
 
     def test_park_persists_outcome_and_blocks_repeat(self):
-        for failure, phase in ((None, 'sleep_accepted'), ('sleep', 'isolated'), ('lock:E', 'armed')):
+        # Current park() reads GUI shutdown_disks.json and sets overall phase to
+        # 'blocked' when SLEEP was attempted but did not succeed (slot phase may
+        # still be 'isolated'). Fixtures follow that contract; parking behavior
+        # is not changed to match the older test.
+        for failure, phase in ((None, 'sleep_accepted'), ('sleep', 'blocked'), ('lock:E', 'armed')):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, \
                  patch.object(safe, 'state_path', return_value=Path(directory) / 'state.json'), \
+                 patch.object(safe, 'get_base_path', return_value=directory), \
+                 patch.object(safe, 'current_boot_id', return_value='boot-test'), \
                  patch.object(safe, 'exclusive', side_effect=lambda: nullcontext()), \
-                 patch.object(safe, 'inventory', return_value={'volumes': [{'DriveLetter': None}]}) as inventory, \
+                 patch.object(safe, 'inventory') as inventory, \
                  patch.object(safe, 'WindowsBackend') as factory:
-                safe.save_state({'phase': 'armed', 'target': {'index': 3, 'serial': 'ABC', 'pnp_id': 'USB-TARGET'}})
+                managed_id = 'USB-TARGET|ABC'
+                manifest = {
+                    'managed_disk_whitelist': [managed_id],
+                    'disks': [{
+                        'index': 3, 'serial_number': 'ABC', 'pnp_id': 'USB-TARGET',
+                        'model': 'Test Disk', 'managed_id': managed_id,
+                        'is_removable': True,
+                    }],
+                }
+                (Path(directory) / 'shutdown_disks.json').write_text(
+                    __import__('json').dumps(manifest), encoding='utf-8')
+                inventory.return_value = {
+                    'disk': {'SerialNumber': 'ABC', 'BusType': 'USB', 'IsBoot': False,
+                             'IsSystem': False, 'IsOffline': False, 'Size': 100,
+                             'Number': 3, 'PartitionStyle': 'GPT'},
+                    'volumes': [{'DriveLetter': None}],
+                    'physical': [], 'managers': [], 'pagefiles': [],
+                }
+                safe.save_state({'phase': 'armed', 'boot_id': 'boot-test'})
                 backend = FakeBackend(failure)
                 def create(snapshot, serial, record, **kwargs):
                     backend.record = record
                     return backend
                 factory.side_effect = create
                 result = safe.park()
-                self.assertEqual(result['ok'], failure is None)
+                self.assertEqual(result['ok'], failure is None, result)
                 self.assertEqual(safe.load_state()['phase'], phase)
                 self.assertNotIn('eject', backend.calls)
                 if phase != 'armed':

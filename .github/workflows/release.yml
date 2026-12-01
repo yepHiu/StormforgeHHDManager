@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-package:
+    name: Windows package
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Write upload-only report client from secret
+        env:
+          REPORT_CLIENT_JSON: ${{ secrets.REPORT_CLIENT_JSON }}
+        shell: bash
+        run: |
+          if [ -z "$REPORT_CLIENT_JSON" ]; then
+            echo "::error::Missing repository secret REPORT_CLIENT_JSON."
+            echo "build.spec requires an upload-only report_client.json (upload_url + token only)."
+            echo "That file is private and must never be committed. Add it as a repository secret."
+            exit 1
+          fi
+          printf '%s' "$REPORT_CLIENT_JSON" > report_client.json
+          python -c "import json; c=json.load(open('report_client.json', encoding='utf-8')); assert c.get('upload_url') and c.get('token'), 'upload_url and token required'; extra=set(c)-{'upload_url','token'}; assert not extra, f'non-client fields: {extra}'"
+
+      - name: Build with PyInstaller
+        run: python -m PyInstaller --noconfirm --clean build.spec
+
+      - name: Stage zip
+        shell: bash
+        run: |
+          if [ ! -d dist/Stormforge_DiskManager_v1.3.99 ]; then
+            echo "Expected dist/Stormforge_DiskManager_v1.3.99 from build.spec" >&2
+            ls -la dist || true
+            exit 1
+          fi
+          # Never ship the secret file unpacked next to the zip we attach.
+          rm -f report_client.json
+          mkdir -p artifacts
+          powershell.exe -NoProfile -Command "Compress-Archive -Path 'dist/Stormforge_DiskManager_v1.3.99/*' -DestinationPath 'artifacts/Stormforge_DiskManager_v1.3.99.zip' -Force"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stormforge_DiskManager_v1.3.99
+          path: artifacts/Stormforge_DiskManager_v1.3.99.zip
+          if-no-files-found: error
+
+      - name: Attach zip to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/Stormforge_DiskManager_v1.3.99.zip
+          generate_release_notes: true

@@ -101,3 +101,6 @@ release/
 server/
 report_server.json
 report_client.json
+
+# Runtime state written by the app or UI preview (must not be committed)
+shutdown_disks.json

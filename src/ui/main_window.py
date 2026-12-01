@@ -1,10 +1,12 @@
-from PySide6.QtWidgets import (QMainWindow, QLabel, QVBoxLayout, QHBoxLayout, QWidget, 
-                             QMessageBox, QSystemTrayIcon, QMenu, QApplication, QStyle, 
-                             QTableWidget, QTableWidgetItem, QHeaderView, QListWidget, 
-                             QListWidgetItem, QFrame, QScrollArea, QPushButton, QSlider,
-                             QDialog, QTextEdit, QFileDialog, QCheckBox, QInputDialog)
-from PySide6.QtWidgets import QTabWidget, QGridLayout
-from PySide6.QtGui import QIcon, QAction, QColor, QFont, QPalette, QPixmap
+from PySide6.QtWidgets import (
+    QMainWindow, QLabel, QVBoxLayout, QHBoxLayout, QWidget,
+    QMessageBox, QSystemTrayIcon, QMenu, QApplication, QStyle,
+    QTableWidget, QTableWidgetItem, QHeaderView, QListWidget,
+    QListWidgetItem, QFrame, QScrollArea, QPushButton, QSlider,
+    QDialog, QTextEdit, QFileDialog, QCheckBox, QInputDialog,
+    QTabWidget, QGridLayout, QProgressBar,
+)
+from PySide6.QtGui import QIcon, QAction, QColor, QFont, QPalette, QPixmap, QKeySequence, QShortcut
 from PySide6.QtCore import Qt, Slot, Signal, QSize, QThread, QTimer
 import logging
 import os
@@ -21,22 +23,41 @@ from ctypes import wintypes
 from datetime import datetime
 
 from src.hal.win32_api import Win32API, SafeRemovalPatcher, WM_DEVICECHANGE
+from src.hal.removal_notifications import BCAST_QUERY_DENY
+from src.core.native_eject import native_devicechange_reply
+from src.core.user_notices import (
+    TRAY_SAFE_REMOVE_HINT,
+    shutdown_service_warning,
+    smart_interval_warning,
+)
 from src.core.monitor_service import MonitorService
 from src.core.device_manager import DeviceManager
 from src.core.config_manager import ConfigManager
 from src.core.shutdown_guard import ShutdownGuard
-from src.utils.paths import get_resource_path
+from src.utils.paths import get_resource_path, get_base_path
 from src.utils.log_reporter import LogReporter, load_report_server_config
+from src.utils.atomic_json import atomic_write_json
+from src.ui.dialogs import (
+    UpdateCheckThread, ListHandler, LogDialog, SlotHistoryDialog, ReportDialog,
+)
+from src.ui.list_model import (
+    choose_selection, identity_signature, material_signature, selection_identity,
+    sort_disks, detail_identity, row_key,
+)
+from src.ui.slot_table import SlotTable
+from src.ui.inspector import InspectorPane
+from src.ui.settings import SettingsDialog
+from src.ui import theme
 
-logging.info("Win32API 导入成功")
+logging.debug("UI 模块加载完成")
 
-# Win32 Constants
 WM_QUERYENDSESSION = 0x0011
 WM_ENDSESSION = 0x0016
 WM_POWERBROADCAST = 0x0218
 PBT_APMSUSPEND = 0x0004
 PBT_APMRESUMESUSPEND = 0x0007
 PBT_APMRESUMEAUTOMATIC = 0x0012
+
 
 class MSG(ctypes.Structure):
     _fields_ = [
@@ -46,503 +67,17 @@ class MSG(ctypes.Structure):
         ("lParam", wintypes.LPARAM),
         ("time", wintypes.DWORD),
         ("pt", wintypes.POINT),
-#       ("lPrivate", wintypes.DWORD), # Padding sometimes needed
     ]
 
-class UpdateCheckThread(QThread):
-    """后台线程检查 Gitee 更新"""
-    finished_signal = Signal(dict) # Returns a dict with update info
-
-    def __init__(self, current_version):
-        super().__init__()
-        self.current_version = current_version.lower().lstrip('v')
-        self.repo_url = "https://gitee.com/api/v5/repos/stormforge/JiFengZhiHDDManager/releases/latest"
-
-    def run(self):
-        try:
-            response = requests.get(self.repo_url, timeout=10)
-            if response.status_code == 200:
-                data = response.json()
-                latest_tag = data.get("tag_name", "v0.0.0").lower().lstrip('v')
-                
-                # Simple version comparison
-                is_newer = self.compare_versions(latest_tag, self.current_version) > 0
-                
-                self.finished_signal.emit({
-                    "success": True,
-                    "is_newer": is_newer,
-                    "latest_version": data.get("tag_name"),
-                    "changelog": data.get("body", "无更新日志"),
-                    "download_url": data.get("html_url")
-                })
-            else:
-                self.finished_signal.emit({"success": False, "error": f"API Error: {response.status_code}"})
-        except Exception as e:
-            logging.error(f"检查更新失败: {e}")
-            self.finished_signal.emit({"success": False, "error": str(e)})
-
-    def compare_versions(self, v1, v2):
-        """Compare two version strings like 1.3.33 and 1.3.32"""
-        try:
-            parts1 = [int(p) for p in v1.split('.')]
-            parts2 = [int(p) for p in v2.split('.')]
-            
-            # Pad with zeros
-            max_len = max(len(parts1), len(parts2))
-            parts1.extend([0] * (max_len - len(parts1)))
-            parts2.extend([0] * (max_len - len(parts2)))
-            
-            for i in range(max_len):
-                if parts1[i] > parts2[i]:
-                    return 1
-                if parts1[i] < parts2[i]:
-                    return -1
-            return 0
-        except Exception:
-            return 0
-
-class ListHandler(logging.Handler):
-    def __init__(self, log_list=None):
-        super().__init__()
-        self.records = log_list if log_list is not None else []
-
-    def emit(self, record):
-        try:
-            msg = self.format(record)
-            self.records.append(msg)
-        except Exception:
-            pass
-
-class LogDialog(QDialog):
-    def __init__(self, logs, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("设备扫描与恢复日志")
-        self.resize(700, 500)
-        layout = QVBoxLayout(self)
-        
-        info_label = QLabel("如果设备未能成功恢复，请查看以下日志寻找原因：")
-        layout.addWidget(info_label)
-        
-        self.text_edit = QTextEdit()
-        self.text_edit.setReadOnly(True)
-        self.text_edit.setPlainText("\n".join(logs))
-        self.text_edit.setStyleSheet("font-family: Consolas, monospace; font-size: 10pt;")
-        layout.addWidget(self.text_edit)
-        
-        btn_layout = QHBoxLayout()
-        copy_btn = QPushButton("复制日志")
-        copy_btn.clicked.connect(self.copy_logs)
-        close_btn = QPushButton("关闭")
-        close_btn.clicked.connect(self.accept)
-        btn_layout.addWidget(copy_btn)
-        btn_layout.addWidget(close_btn)
-        layout.addLayout(btn_layout)
-        
-    def copy_logs(self):
-        clipboard = QApplication.clipboard()
-        clipboard.setText(self.text_edit.toPlainText())
-        QMessageBox.information(self, "提示", "日志已复制到剪贴板")
-
-class SlotHistoryDialog(QDialog):
-    """历史槽位：白名单补种/更早日期的槽位记录，可逐个恢复或清除。"""
-
-    def __init__(self, rows, on_restore, on_remove, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("历史槽位")
-        self.resize(680, 460)
-        self.setStyleSheet("background-color:#1e1e1e; color:#ffffff;")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        hint = QLabel(
-            "以下槽位当前未被识别（多为白名单历史记录）。\n"
-            "「恢复槽位」= 让 Windows 重新枚举该盘位的设备节点（不是恢复盘内数据）；"
-            "「清除记录」= 把它从历史中移除。")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:#aaaaaa; font-size:12px; padding-bottom:8px;")
-        layout.addWidget(hint)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setSpacing(8)
-        for row in rows:
-            line = QHBoxLayout()
-            enclosure = (row.get("slot_enclosure") or "硬盘柜").replace("DISK&", "")
-            label = QLabel("{} · {} · 上次 {}".format(
-                enclosure, row.get("serial") or "?", row.get("model") or "未知"))
-            label.setToolTip(row.get("slot_id") or "")
-            label.setStyleSheet("color:#dddddd; font-size:13px;")
-            restore_btn = QPushButton("恢复槽位")
-            restore_btn.setFixedSize(96, 30)
-            restore_btn.setStyleSheet(
-                "QPushButton { background:#ffb300; color:#1a1a1a; border:none;"
-                " border-radius:4px; font-weight:bold; font-size:12px; }")
-            remove_btn = QPushButton("清除记录")
-            remove_btn.setFixedSize(84, 30)
-            remove_btn.setStyleSheet(
-                "QPushButton { background:#333333; color:#dddddd; border:1px solid #555;"
-                " border-radius:4px; font-size:12px; }")
-            restore_btn.clicked.connect(lambda *_, r=row: on_restore(r))
-            remove_btn.clicked.connect(lambda *_, r=row, b=remove_btn:
-                                       (on_remove(r), b.setEnabled(False)))
-            line.addWidget(label, 1)
-            line.addWidget(restore_btn, 0)
-            line.addWidget(remove_btn, 0)
-            content_layout.addLayout(line)
-        content_layout.addStretch()
-        scroll.setWidget(content)
-        layout.addWidget(scroll, 1)
-        close_btn = QPushButton("关闭")
-        close_btn.setFixedHeight(34)
-        close_btn.clicked.connect(self.accept)
-        layout.addWidget(close_btn)
-
-
-class ReportDialog(QDialog):
-    _upload_finished = Signal(dict)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("错误报告与分析")
-        self.resize(700, 600)
-        self.setStyleSheet("""
-            QDialog { background-color: #1a1a1a; color: #ffffff; }
-            QLabel { color: #ffffff; font-size: 14px; }
-            QPushButton { background-color: #333333; color: white; border: 1px solid #555; padding: 6px 12px; border-radius: 4px; }
-            QPushButton:hover { background-color: #444444; }
-            QTextEdit { background-color: #262626; color: #dddddd; border: 1px solid #3d3d3d; font-family: Consolas; font-size: 12px; }
-            QCheckBox { color: #aaaaaa; }
-        """)
-        
-        self.reporter = LogReporter()
-        self.config_manager = parent.config_manager if parent else ConfigManager()
-        self.report_config = self.config_manager.get_report_config()
-        self.app_version = getattr(parent, "version", None) or "1.3.74"
-        self._server_cfg = load_report_server_config()
-        self._upload_finished.connect(self._on_upload_finished)
-        
-        layout = QVBoxLayout(self)
-        layout.setSpacing(15)
-        layout.setContentsMargins(20, 20, 20, 20)
-        
-        # 1. Header
-        header = QLabel("自动日志分析结果")
-        header.setStyleSheet("font-weight: bold; color: #76b900; font-size: 16px;")
-        layout.addWidget(header)
-        
-        # 2. Analysis Text
-        self.analysis_text = QTextEdit()
-        self.analysis_text.setReadOnly(True)
-        layout.addWidget(self.analysis_text)
-        
-        # Load analysis immediately
-        self.load_analysis()
-        
-        # 3. Settings
-        # 自动上传未启用：一键上传已覆盖人工反馈场景，避免误传
-        # （报告服务器地址/密钥由程序目录 report_server.json 提供，如需自动上传可在此开启）
-
-        # 4. Actions
-        btn_layout = QHBoxLayout()
-        
-        self.export_btn = QPushButton("仅导出到本地...")
-        self.export_btn.clicked.connect(self.do_export)
-        
-        self.send_btn = QPushButton("一键上传服务器 (推荐)")
-        self.send_btn.setStyleSheet("background-color: #76b900; color: black; font-weight: bold; border: none;")
-        self.send_btn.clicked.connect(self.do_upload_report)
-        
-        self.close_btn = QPushButton("关闭")
-        self.close_btn.clicked.connect(self.accept)
-        
-        btn_layout.addWidget(self.export_btn)
-        btn_layout.addStretch()
-        btn_layout.addWidget(self.send_btn)
-        btn_layout.addWidget(self.close_btn)
-        layout.addLayout(btn_layout)
-        
-    def load_analysis(self):
-        issues = self.reporter.analyze_logs()
-        if not issues:
-            self.analysis_text.setPlainText("未发现明显的错误日志。")
-        else:
-            self.analysis_text.setPlainText("\n\n".join(issues))
-            
-    def do_export(self):
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        default_name = f"JiFengZhi_Logs_{timestamp}.zip"
-        
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "导出错误日志", 
-            os.path.join(os.path.expanduser("~"), "Desktop", default_name),
-            "Zip Files (*.zip)"
-        )
-        
-        if file_path:
-            zip_path = self.reporter.pack_logs()
-            if zip_path:
-                shutil.copy2(zip_path, file_path)
-                QMessageBox.information(self, "导出成功", f"日志已保存至:\n{file_path}")
-                try:
-                    subprocess.Popen(f'explorer /select,"{file_path}"')
-                except:
-                    pass
-            else:
-                QMessageBox.critical(self, "导出失败", "无法创建日志包")
-        
-    def do_upload_report(self):
-        """一键上传：打包日志 → POST 到云主机固定目录。"""
-        if not self._server_cfg:
-            QMessageBox.warning(
-                self, "未配置报告服务器",
-                "程序目录下缺少 report_server.json（云端地址与密钥）。\n"
-                "请改用「仅导出到本地」保存日志包。",
-            )
-            return
-        dialog = QInputDialog(self)
-        dialog.setWindowTitle("上传日志报告")
-        dialog.setLabelText("请简单描述遇到的问题（可留空）：")
-        dialog.setOption(QInputDialog.UsePlainTextEditForTextInput, True)
-        dialog.setOkButtonText("上传")
-        dialog.setCancelButtonText("取消")
-        dialog.setStyleSheet("""
-            QInputDialog { background-color: #1a1a1a; color: #ffffff; }
-            QLabel { color: #ffffff; }
-            QPlainTextEdit, QTextEdit, QLineEdit {
-                background-color: #262626; color: #ffffff;
-                border: 1px solid #555555; border-radius: 4px;
-                padding: 8px; font-size: 14px;
-                selection-background-color: #9147ff;
-                selection-color: #ffffff;
-            }
-        """)
-        dialog.resize(520, 280)
-        if dialog.exec() != QDialog.Accepted:
-            return
-        desc = dialog.textValue().strip()[:500]
-
-        self.send_btn.setEnabled(False)
-        self.send_btn.setText("正在上传...")
-        self.status_hint = desc
-        QApplication.processEvents()
-
-        threading.Thread(
-            target=self._upload_worker,
-            args=(desc, self.app_version),
-            daemon=True,
-        ).start()
-
-    def _upload_worker(self, description, version):
-        try:
-            ok, msg = self.reporter.send_report(
-                description=description, version=version
-            )
-            result = {"ok": ok, "msg": msg}
-        except Exception as e:
-            logging.error(f"上传日志异常: {e}")
-            result = {"ok": False, "msg": str(e)}
-        self._upload_finished.emit(result)
-
-    def _on_upload_finished(self, result):
-        self.send_btn.setEnabled(True)
-        self.send_btn.setText("一键上传服务器 (推荐)")
-
-        if result.get("ok"):
-            QMessageBox.information(
-                self, "上传成功",
-                "日志已上传成功，可用于排查问题。\n请将问题发生的时间和操作步骤告知技术支持。"
-            )
-            self.accept()
-        else:
-            box = QMessageBox(self)
-            box.setWindowTitle("上传失败")
-            box.setText(
-                f"上传失败：{result.get('msg')}\n\n"
-                "可以改用「仅导出到本地」保存日志包，稍后重试上传。"
-            )
-            save_btn = box.addButton("导出到本地", QMessageBox.ActionRole)
-            box.addButton("关闭", QMessageBox.AcceptRole)
-            box.exec()
-            if box.clickedButton() == save_btn:
-                self.do_export()
-            
-    def accept(self):
-        # Save checkbox state if it existed
-        # self.config_manager.set_report_config(self.auto_report_cb.isChecked())
-        super().accept()
-
-NVIDIA_STYLE = """
-QMainWindow {
-    background-color: #0c0c0c;
-    font-family: "OPPO Sans", "Microsoft YaHei", "Segoe UI", sans-serif;
-    font-size: 14px;
-}
-QWidget {
-    font-family: "OPPO Sans", "Microsoft YaHei", "Segoe UI", sans-serif;
-    color: #ffffff;
-}
-QWidget#CentralWidget {
-    background-color: #0c0c0c;
-}
-QListWidget {
-    background-color: #1a1a1a;
-    border: none;
-    outline: none;
-    padding: 0px;
-}
-QListWidget::item {
-    background-color: #262626;
-    border: 1px solid #2d2d2d;
-    border-radius: 6px;
-    margin: 3px 8px;
-}
-QListWidget::item:selected {
-    background-color: #333333;
-    border: 1px solid #9147ff;
-}
-QListWidget::item:hover {
-    background-color: #2d2d2d;
-}
-QLabel {
-    color: #ffffff;
-}
-QLabel#TitleLabel {
-    font-size: 25px;
-    font-weight: bold;
-    color: #9147ff;
-}
-QLabel#StatusLabel {
-    font-size: 14px;
-    color: #aaaaaa;
-}
-QFrame#Card, QFrame#DetailCard {
-    background-color: #1a1a1a;
-    border: 1px solid #2d2d2d;
-    border-radius: 8px;
-}
-QTableWidget {
-    background-color: #1a1a1a;
-    color: #ffffff;
-    gridline-color: #2d2d2d;
-    border: 1px solid #2d2d2d;
-    border-radius: 6px;
-    selection-background-color: #333333;
-}
-QHeaderView::section {
-    background-color: #262626;
-    color: #9147ff;
-    padding: 8px;
-    border: none;
-    border-right: 1px solid #2d2d2d;
-    font-weight: bold;
-}
-QTabWidget::pane {
-    border: none;
-    background: transparent;
-    top: -1px;
-}
-QTabBar::tab {
-    background: transparent;
-    color: #aaaaaa;
-    padding: 10px 22px;
-    margin-right: 6px;
-    border-bottom: 2px solid transparent;
-    font-weight: bold;
-}
-QTabBar::tab:selected {
-    color: #ffffff;
-    border-bottom: 2px solid #9147ff;
-}
-QTabBar::tab:hover { color: #c19bff; }
-QPushButton {
-    min-height: 36px;
-    padding: 0 16px;
-    border-radius: 7px;
-    border: 1px solid #444444;
-    background-color: #333333;
-    color: #ffffff;
-    font-weight: bold;
-}
-QPushButton:hover { background-color: #444444; border-color: #666666; }
-QPushButton:pressed { background-color: #262626; }
-QPushButton:disabled { background-color: #1a1a1a; color: #666666; border-color: #2d2d2d; }
-QPushButton#PrimaryAction {
-    background-color: #76b900;
-    color: #000000;
-    border-color: #76b900;
-    min-height: 42px;
-    padding: 0 24px;
-}
-QPushButton#PrimaryAction:hover { background-color: #88d000; }
-QPushButton#SecondaryAction {
-    background-color: #9147ff;
-    color: #ffffff;
-    border-color: #9147ff;
-    min-height: 42px;
-    padding: 0 24px;
-}
-QPushButton#SecondaryAction:hover { background-color: #a66dff; border-color: #a66dff; }
-QCheckBox { spacing: 9px; color: #dddddd; }
-QCheckBox::indicator { width: 20px; height: 20px; }
-QSlider::groove:horizontal {
-    height: 6px;
-    background: #1a1a1a;
-    border: 1px solid #3d3d3d;
-    border-radius: 3px;
-}
-QSlider::handle:horizontal {
-    width: 18px;
-    height: 18px;
-    margin: -6px 0;
-    background: #76b900;
-    border: 1px solid #76b900;
-    border-radius: 9px;
-}
-QScrollBar:vertical {
-    background: transparent;
-    width: 9px;
-}
-QScrollBar::handle:vertical {
-    background: #333333;
-    border-radius: 4px;
-    min-height: 40px;
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0px;
-}
-QMenu {
-    background-color: #1a1a1a;
-    color: #ffffff;
-    border: 1px solid #2d2d2d;
-}
-QMenu::item {
-    padding: 8px 25px;
-}
-QMenu::item:selected {
-    background-color: #333333;
-    color: #9147ff;
-}
-QMessageBox {
-    background-color: #1a1a1a;
-}
-QMessageBox QLabel {
-    color: #ffffff;
-}
-"""
 
 def unmanaged_external_disks(data, whitelist):
-    """挑出"外置、有 managed_id、但不在白名单里"的盘。
-
-    这些盘不会被读取健康状态，**关机时也不会被停转**——必须在界面上说清楚。
-    （白名单按 pnp_id|桥接序列号 记录，换柜子/换 USB 口/换盘位后会整体失效。）
-    """
+    """挑出"外置、有 managed_id、但不在白名单里"的盘。"""
     from src.core.disk_whitelist import is_external_disk
     whitelist = set(whitelist or ())
     result = []
     for disk in data or []:
         if not disk.get("is_removable") or disk.get("slot_missing"):
-            continue          # 未在位槽位不算"未纳入管理的外置盘"
+            continue
         managed_id = disk.get("managed_id") or ""
         if not managed_id or managed_id in whitelist:
             continue
@@ -552,64 +87,67 @@ def unmanaged_external_disks(data, whitelist):
 
 
 class MainWindow(QMainWindow):
-    # Signal to update UI from background thread
     update_data_signal = Signal(list)
     _refresh_done_signal = Signal(dict)
+    _list_refresh_done_signal = Signal(dict)
+    _health_progress_signal = Signal(dict)
     _wake_done_signal = Signal(dict)
     _reactivate_done_signal = Signal(dict)
-    # 注意：后台线程里**不能**用 QTimer.singleShot 回主线程——它依赖调用线程的
-    # 事件循环，普通 threading.Thread 没有事件循环，回调永远不会触发
-    # （表现为按钮一直停在“正在弹出.../正在深度休眠...”）。跨线程回主线程必须用信号。
     _eject_done_signal = Signal(dict)
     _spindown_done_signal = Signal(dict)
     _eject_progress_signal = Signal(str)
 
-    # WM_DEVICECHANGE 的 wParam：设备到达 / 移除完成 / 设备树变化 → 需要重扫
     DEVICE_CHANGE_TRIGGERS = (0x8000, 0x8004, 0x0007)
     DEVICE_CHANGE_DEBOUNCE_MS = 1500
+    UI_COALESCE_MS = 80
 
-    def __init__(self, silent_mode=False):
-        logging.info("正在初始化 MainWindow...")
+    HINT_NORMAL_TEXT = "勾选硬盘前的“纳入管理”，程序才会读取状态或执行休眠、弹出。"
+    HINT_NORMAL_STYLE = ""
+    HINT_WARN_STYLE = ""
+
+    def __init__(self, silent_mode=False, preview=False, preview_data=None):
+        logging.debug("正在初始化 MainWindow...")
         super().__init__()
         self._silent_mode = silent_mode
+        self._preview = bool(preview)
+        self._preview_data = preview_data
         self.version = "1.3.99"
-        # 未纳入管理的外置盘提示：记录上次提示过的集合，避免每次都弹通知
         self._unmanaged_hint_key = ()
-        # 折叠进"历史槽位"弹窗的槽位行（由 monitor.get_slot_view 计算）
         self._hidden_slot_rows = []
+        self.disk_data = []
+        self._last_signature = None
+        self._pending_ui_data = None
+        self._selection = None
+        self._startup_painted = False
         self.setWindowTitle(f"疾风知硬盘柜管理程序 v{self.version}")
-        self.resize(1220, 800)
-        self.setMinimumSize(1040, 680)
-        self.setStyleSheet(NVIDIA_STYLE)
-        
-        # 提高进程关机优先级 (0x280 > 0x100)
-        try:
-            ctypes.windll.kernel32.SetProcessShutdownParameters(0x280, 0)
-            logging.info("进程关机优先级已设置为 0x280")
-        except Exception as e:
-            logging.warning(f"设置关机优先级失败: {e}")
-        
-        # Initialize Managers
+        self.resize(theme.dpi_scale(1220, self), theme.dpi_scale(800, self))
+        self.setMinimumSize(theme.dpi_scale(1040, self), theme.dpi_scale(680, self))
+        theme.apply_theme(self)
+
+        if not self._preview:
+            try:
+                ctypes.windll.kernel32.SetProcessShutdownParameters(0x280, 0)
+                logging.debug("进程关机优先级已设置为 0x280")
+            except Exception as e:
+                logging.debug("设置关机优先级失败: %s", e)
+
         self.config_manager = ConfigManager()
         self.device_manager = DeviceManager()
-        
-        # Load Icon
+
         icon_path = get_resource_path(os.path.join("assets", "icon.png"))
         if os.path.exists(icon_path):
-            app_icon = QIcon(icon_path)
-            self.setWindowIcon(app_icon)
-        else:
-            logging.warning(f"Icon file not found at {icon_path}")
+            self.setWindowIcon(QIcon(icon_path))
 
-        # 启用深色标题栏
-        try:
-            Win32API.set_dark_mode(int(self.winId()))
-        except Exception as e:
-            logging.warning(f"启用深色标题栏失败: {e}")
-        
-        # Connect signal
+        if not self._preview:
+            try:
+                Win32API.set_dark_mode(int(self.winId()))
+            except Exception as e:
+                logging.debug("启用深色标题栏失败: %s", e)
+
         self.update_data_signal.connect(self.handle_data_update)
-        self._refresh_done_signal.connect(self._on_refresh_done)
+        self._refresh_done_signal.connect(self._on_health_done)
+        self._list_refresh_done_signal.connect(self._on_list_refresh_done)
+        self._health_progress_signal.connect(self._on_health_progress)
         self._wake_done_signal.connect(self._on_wake_complete)
         self._reactivate_done_signal.connect(self._on_reactivate_done)
         self._eject_done_signal.connect(self._on_eject_complete)
@@ -617,440 +155,224 @@ class MainWindow(QMainWindow):
         self._eject_progress_signal.connect(self._on_eject_progress)
         self._eject_active = None
         self._hardware_refresh_active = False
+        self._health_active = False
 
-        # 热插拔：设备到达/移除/设备树变化后去抖重扫（USB 硬盘柜上电会连发一串事件）。
-        # 单次触发 + 重复 start() 重新计时 = 去抖；真正的重扫在工作线程里做。
         self._pending_device_change = 0
         self._device_change_timer = QTimer(self)
         self._device_change_timer.setSingleShot(True)
         self._device_change_timer.setInterval(self.DEVICE_CHANGE_DEBOUNCE_MS)
         self._device_change_timer.timeout.connect(self._on_device_change_settled)
-        
-        # UI Setup
-        central_widget = QWidget()
-        central_widget.setObjectName("CentralWidget")
-        self.setCentralWidget(central_widget)
-        
-        self.main_layout = QHBoxLayout(central_widget)
-        self.main_layout.setContentsMargins(0, 0, 0, 0)
-        self.main_layout.setSpacing(0)
-        
-        # Left Sidebar Area (Logo + List)
-        self.sidebar_container = QWidget()
-        self.sidebar_container.setFixedWidth(340)
-        self.sidebar_container.setStyleSheet("background-color: #1a1a1a; border-right: 1px solid #2d2d2d;")
-        self.sidebar_layout = QVBoxLayout(self.sidebar_container)
-        self.sidebar_layout.setContentsMargins(0, 0, 0, 0)
-        self.sidebar_layout.setSpacing(0)
-        
-        # Logo Area
-        self.logo_label = QLabel()
-        self.logo_label.setAlignment(Qt.AlignCenter)
-        self.logo_label.setContentsMargins(0, 20, 0, 20)
-        # Try loading user logo first
-        logo_path = get_resource_path(os.path.join("assets", "资源 2stormforge_logo.png"))
-        if not os.path.exists(logo_path):
-             logo_path = get_resource_path(os.path.join("assets", "stormforge_logo_d4.png"))
-        if not os.path.exists(logo_path):
-             logo_path = get_resource_path(os.path.join("assets", "icon.png")) # Fallback to app icon
-             
-        if os.path.exists(logo_path):
-            pixmap = QPixmap(logo_path)
-            # Scale to fit width, keep aspect ratio
-            scaled_pixmap = pixmap.scaled(200, 100, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self.logo_label.setPixmap(scaled_pixmap)
-        else:
-            self.logo_label.setText("疾风知硬盘柜")
-            self.logo_label.setStyleSheet("color: #9147ff; font-weight: bold; font-size: 20px; padding: 20px;")
-            
-        self.sidebar_layout.addWidget(self.logo_label)
 
-        # Disk List
-        self.disk_list_title = QLabel("管理硬盘")
-        self.disk_list_title.setStyleSheet(
-            "color: #ffffff; font-size: 17px; font-weight: bold; padding: 4px 14px 0 14px;"
-        )
-        self.sidebar_layout.addWidget(self.disk_list_title)
-        self.disk_list_hint = QLabel("勾选“管理”后，程序才会读取 SMART、休眠、弹出或在关机时停转该硬盘。")
-        self.disk_list_hint.setWordWrap(True)
-        self.disk_list_hint.setStyleSheet(
-            "color: #aaaaaa; font-size: 13px; padding: 2px 14px 10px 14px;"
-        )
-        self.sidebar_layout.addWidget(self.disk_list_hint)
+        self._ui_coalesce_timer = QTimer(self)
+        self._ui_coalesce_timer.setSingleShot(True)
+        self._ui_coalesce_timer.setInterval(self.UI_COALESCE_MS)
+        self._ui_coalesce_timer.timeout.connect(self._flush_pending_ui)
 
-        # 全局「重新识别盘位」：放在列表正上方（以前藏在底部设置区，用户找不到）。
-        # 作用：安全弹出会卸载该盘位的 USB 桥节点，把盘插回同一盘位后 Windows 不会
-        # 自动重建，也不发设备事件；点此让 Windows 重新枚举盘位。
-        self.reactivate_btn = QPushButton("重新识别全部槽位")
-        self.reactivate_btn.setToolTip(
-            "安全弹出后把硬盘插回**同一盘位**，如果系统/本程序没有识别到它，\n"
-            "点此让 Windows 重新枚举该盘位（重新挂载被卸载的 USB 桥节点）。\n"
-            "只做设备重枚举，不读取磁盘数据，不会唤醒正在休眠的盘。\n"
-            "也可以在右侧选中某个槽位后点「重新识别此盘位」。")
-        self.reactivate_btn.setObjectName("ReactivateButton")
-        self.reactivate_btn.setFixedHeight(40)
-        self.reactivate_btn.setStyleSheet("""
-            QPushButton#ReactivateButton {
-                background-color: #ffb300;
-                color: #1a1a1a;
-                border: none;
-                border-radius: 4px;
-                font-weight: bold;
-                font-size: 13px;
-                text-align: center;
-                padding: 4px 8px;
-            }
-            QPushButton#ReactivateButton:hover { background-color: #ffc233; }
-            QPushButton#ReactivateButton:disabled { background-color: #6b5a1e; color: #999999; }
-        """)
-        self.reactivate_btn.clicked.connect(lambda *_: self.on_reactivate_clicked())
-        reactivate_wrap = QWidget()
-        reactivate_wrap_layout = QVBoxLayout(reactivate_wrap)
-        reactivate_wrap_layout.setContentsMargins(12, 0, 12, 10)
-        reactivate_wrap_layout.addWidget(self.reactivate_btn)
-        self.sidebar_layout.addWidget(reactivate_wrap)
-
-        self.sidebar = QListWidget()
-        self.sidebar.setFrameShape(QFrame.NoFrame) # Remove border as container has it
-        self.sidebar.setSpacing(3)
-        self.sidebar.setStyleSheet("""
-            QListWidget { background: #1a1a1a; border: none; outline: none; }
-            QListWidget::item { border-radius: 5px; margin: 0 7px; }
-            QListWidget::item:selected { background: #303030; }
-            QListWidget::item:hover { background: #252525; }
-        """)
-        self.sidebar.itemClicked.connect(self.on_disk_selected)
-        self._whitelist_checkboxes = {}
-        # Give stretch to list so it takes available space
-        self.sidebar_layout.addWidget(self.sidebar, 1)
-
-        # Settings Area (Placed in Sidebar, AT THE BOTTOM)
-        self.settings_container = QWidget()
-        self.settings_container.setStyleSheet("background-color: #1a1a1a; border-top: 1px solid #2d2d2d;")
-        self.settings_layout = QVBoxLayout(self.settings_container)
-        self.settings_layout.setContentsMargins(10, 10, 10, 10)
-        self.settings_layout.setSpacing(8)
-
-        # 1. Refresh Button (Green)
-        self.refresh_btn = QPushButton("刷新硬盘状态")
-        self.refresh_btn.setToolTip("重新读取已管理硬盘的状态，不重启硬盘柜或存储控制器。")
-        self.refresh_btn.setObjectName("RefreshButton")
-        self.refresh_btn.setFixedHeight(38)
-        self.refresh_btn.setStyleSheet("""
-            QPushButton#RefreshButton {
-                background-color: #76b900;
-                color: #000000;
-                border: none;
-                border-radius: 4px;
-                font-weight: bold;
-                font-size: 13px;
-            }
-            QPushButton#RefreshButton:hover { background-color: #88d000; }
-        """)
-        self.refresh_btn.clicked.connect(self.on_refresh_clicked)
-        self.settings_layout.addWidget(self.refresh_btn)
-        self.refresh_warning = QLabel(
-            "注意区分：列表上方的「重新识别全部槽位」是让 Windows 重新挂载被弹出的盘位"
-            "（用于「弹出后插回却认不到」）；本按钮（刷新硬盘状态）只是重新读取 SMART "
-            "健康数据，无法恢复被弹出的盘位。")
-        self.refresh_warning.setWordWrap(True)
-        self.refresh_warning.setStyleSheet("color: #8f9bac; font-size: 12px;")
-        self.settings_layout.addWidget(self.refresh_warning)
-
-        # 说明：「重新识别盘位」按钮已移到列表上方（列表区），这里不再重复放置。
-        # ⚠ 不要把 self.reactivate_btn 再加进 settings_layout：同一控件加进两个布局
-        #   会被 Qt 重新 parent，导致整个侧栏布局错乱（v1.3.95 实测 UI 坏掉的原因）。
-
-
-        # 2. Check Update Button (Purple accent)
-        self.check_update_btn = QPushButton("检查软件更新")
-        self.check_update_btn.setObjectName("CheckUpdateButton")
-        self.check_update_btn.setFixedHeight(32)
-        self.check_update_btn.setStyleSheet("""
-            QPushButton#CheckUpdateButton {
-                background-color: #333333;
-                color: #ffffff;
-                border: 1px solid #9147ff;
-                border-radius: 4px;
-                font-size: 12px;
-            }
-            QPushButton#CheckUpdateButton:hover { background-color: #444444; border-color: #a875ff; }
-        """)
-        self.check_update_btn.clicked.connect(self.on_check_update_clicked)
-        self.settings_layout.addWidget(self.check_update_btn)
-
-        # 3. Export Logs Button (Grey)
-        self.export_logs_btn = QPushButton("错误报告与分析")
-        self.export_logs_btn.setObjectName("ExportLogsButton")
-        self.export_logs_btn.setFixedHeight(32)
-        self.export_logs_btn.setStyleSheet("""
-            QPushButton#ExportLogsButton {
-                background-color: #333333;
-                color: #ffffff;
-                border: 1px solid #444444;
-                border-radius: 4px;
-                font-size: 12px;
-            }
-            QPushButton#ExportLogsButton:hover { background-color: #444444; }
-        """)
-        self.export_logs_btn.clicked.connect(self.export_logs)
-        self.settings_layout.addWidget(self.export_logs_btn)
-
-        # 4. Autostart Checkbox — 驱动级功能：固定启用，无需 UI 操作
-        from PySide6.QtWidgets import QCheckBox
-        self.autostart_checkbox = QCheckBox("随系统启动（驱动级，固定开启）")
-        self.autostart_checkbox.setStyleSheet("color: #888888; font-size: 12px; padding: 5px;")
-        self.autostart_checkbox.setChecked(True)
-        self.autostart_checkbox.setEnabled(False)
-        self.autostart_checkbox.setToolTip("程序已注册为开机自启动，静默运行守护硬盘休眠保护。")
-        self.settings_layout.addWidget(self.autostart_checkbox)
-
-        # 5. Shutdown Auto-Eject Checkbox — 驱动级功能：固定启用
-        self.shutdown_eject_checkbox = QCheckBox("关机/休眠时自动停转白名单硬盘（固定开启）")
-        self.shutdown_eject_checkbox.setStyleSheet("color: #888888; font-size: 12px; padding: 5px;")
-        self.shutdown_eject_checkbox.setChecked(True)
-        self.shutdown_eject_checkbox.setEnabled(False)
-        self.shutdown_eject_checkbox.setToolTip("系统关机时仅处理白名单外置硬盘；休眠事件遵循相同白名单限制。")
-        self.settings_layout.addWidget(self.shutdown_eject_checkbox)
-
-        # 6. Safe Removal Spin-Down Patch Checkbox — 驱动级功能：固定启用
-        self.spindown_patch_checkbox = QCheckBox("GUI 停转并安全弹出")
-        self.spindown_patch_checkbox.setStyleSheet("color: #888888; font-size: 12px; padding: 5px;")
-        self.spindown_patch_checkbox.setChecked(True)
-        self.spindown_patch_checkbox.setEnabled(False)
-        self.spindown_patch_checkbox.setToolTip(
-            "请在本程序界面选择硬盘并点击“停转并安全弹出”。\n"
-            "Windows 系统托盘弹出不再由本程序接管。"
-        )
-        self.settings_layout.addWidget(self.spindown_patch_checkbox)
-        
-        # Add Settings Container to Sidebar (Fixed height by content, NO stretch)
-        self.sidebar_layout.addWidget(self.settings_container, 0)
-
-        self.main_layout.addWidget(self.sidebar_container)
-        
-        # Right Area: Details
-        self.detail_area = QWidget()
-        self.detail_layout = QVBoxLayout(self.detail_area)
-        self.detail_layout.setContentsMargins(30, 30, 30, 30)
-        self.detail_layout.setSpacing(20)
-        
-        self.main_layout.addWidget(self.detail_area)
-        
-        # Header in details
-        self.title_label = QLabel("硬盘状态概览")
-        self.title_label.setObjectName("TitleLabel")
-        self.detail_layout.addWidget(self.title_label)
-        
-        self.status_label = QLabel("正在初始化后台监控服务...")
-        self.status_label.setObjectName("StatusLabel")
-        self.detail_layout.addWidget(self.status_label)
-
-        # Interval Config Area
-        self.interval_container = QWidget()
-        self.interval_layout = QHBoxLayout(self.interval_container)
-        self.interval_label = QLabel("SMART 检测频率: 24小时/次")
-        self.interval_label.setStyleSheet("color: #aaaaaa; font-size: 13px;")
-        
-        self.interval_slider = QSlider(Qt.Horizontal)
-        self.interval_slider.setMinimum(5) # 5 minutes
-        self.interval_slider.setMaximum(1440) # 24 hours (1440 mins)
-        self.interval_slider.setValue(1440)
-        self.interval_slider.setSingleStep(5)
-        self.interval_slider.setPageStep(60)
-        self.interval_slider.setStyleSheet("""
-            QSlider::groove:horizontal {
-                border: 1px solid #3d3d3d;
-                height: 8px;
-                background: #1a1a1a;
-                margin: 2px 0;
-                border-radius: 4px;
-            }
-            QSlider::handle:horizontal {
-                background: #76b900;
-                border: 1px solid #76b900;
-                width: 18px;
-                height: 18px;
-                margin: -7px 0;
-                border-radius: 9px;
-            }
-        """)
-        self.interval_slider.valueChanged.connect(self.on_interval_changed)
-        self.interval_slider.sliderReleased.connect(self.on_interval_set)
-        
-        self.interval_layout.addWidget(self.interval_label)
-        self.interval_layout.addWidget(self.interval_slider)
-        self.detail_layout.addWidget(self.interval_container)
-
-        # Sleep Timer Config Area
-        self.sleep_timer_container = QWidget()
-        self.sleep_timer_layout = QHBoxLayout(self.sleep_timer_container)
-        self.sleep_timer_label = QLabel("硬盘休眠时间: 从不休眠")
-        self.sleep_timer_label.setStyleSheet("color: #aaaaaa; font-size: 13px;")
-        
-        self.sleep_timer_slider = QSlider(Qt.Horizontal)
-        self.sleep_timer_slider.setMinimum(0) # 0 = Never
-        self.sleep_timer_slider.setMaximum(60) # 60 minutes
-        self.sleep_timer_slider.setValue(0)
-        self.sleep_timer_slider.setSingleStep(1)
-        self.sleep_timer_slider.setPageStep(5)
-        self.sleep_timer_slider.setStyleSheet("""
-            QSlider::groove:horizontal {
-                border: 1px solid #3d3d3d;
-                height: 8px;
-                background: #1a1a1a;
-                margin: 2px 0;
-                border-radius: 4px;
-            }
-            QSlider::handle:horizontal {
-                background: #9147ff;
-                border: 1px solid #9147ff;
-                width: 18px;
-                height: 18px;
-                margin: -7px 0;
-                border-radius: 9px;
-            }
-        """)
-        self.sleep_timer_slider.valueChanged.connect(self.on_sleep_timer_changed)
-        self.sleep_timer_slider.sliderReleased.connect(self.on_sleep_timer_set)
-        
-        self.sleep_timer_layout.addWidget(self.sleep_timer_label)
-        self.sleep_timer_layout.addWidget(self.sleep_timer_slider)
-        self.detail_layout.addWidget(self.sleep_timer_container)
-
-        # Action Buttons Area
-        self.actions_layout = QHBoxLayout()
-        
-        self.spin_down_button = QPushButton("深度休眠")
-        self.spin_down_button.setObjectName("SpinDownButton")
-        self.spin_down_button.setFixedWidth(180)
-        self.spin_down_button.setStyleSheet("""
-            QPushButton#SpinDownButton {
-                background-color: #9147ff;
-                color: #ffffff;
-                border: 1px solid #9147ff;
-                border-radius: 4px;
-                padding: 10px 20px;
-                font-weight: bold;
-                font-size: 14px;
-            }
-            QPushButton#SpinDownButton:hover {
-                background-color: #a66dff;
-                border-color: #a66dff;
-            }
-            QPushButton#SpinDownButton:pressed {
-                background-color: #7a35e0;
-            }
-            QPushButton#SpinDownButton:disabled {
-                background-color: #1a1a1a;
-                color: #4d4d4d;
-                border-color: #2d2d2d;
-            }
-        """)
-        self.spin_down_button.clicked.connect(self.on_spin_down_clicked)
-        self.spin_down_button.setEnabled(False) # Default disabled
-        self.actions_layout.addWidget(self.spin_down_button)
-
-        self.actions_layout.addSpacing(10)
-
-        self.eject_button = QPushButton("停转并安全弹出")
-        self.eject_button.setObjectName("EjectButton")
-        self.eject_button.setFixedWidth(180)
-        self.eject_button.clicked.connect(self.on_eject_clicked)
-        self.eject_button.setEnabled(False) # Default disabled
-        self.actions_layout.addWidget(self.eject_button)
-
-        self.actions_layout.addStretch()
-        self.detail_layout.addLayout(self.actions_layout)
-
-        # Windows 休眠机制调整说明（常驻提示，配合深度休眠/黑名单机制使用）
-        self.windows_sleep_hint = QLabel(
-            "Windows 系统休眠调整方法：控制面板 → 电源选项 → 更改计划设置 → 更改高级电源设置 → "
-            "硬盘 → 在此时间后关闭硬盘，建议设置为 10-20 分钟（不要设为「从不」，"
-            "否则 Windows 可能会周期性唤醒已休眠的硬盘）。\n"
-            "注意：Windows 不会自动停转 USB 硬盘柜中的硬盘，深度休眠与关机保护由本程序负责。"
-        )
-        self.windows_sleep_hint.setWordWrap(True)
-        self.windows_sleep_hint.setStyleSheet(
-            "color: #999999; font-size: 12px; padding: 6px 2px; line-height: 1.6;"
-        )
-        self.detail_layout.addWidget(self.windows_sleep_hint)
-        
-        # Content Scroll Area
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setStyleSheet("background: transparent;")
-        
-        self.scroll_content = QWidget()
-        self.scroll_layout = QVBoxLayout(self.scroll_content)
-        self.scroll_layout.setContentsMargins(0, 0, 0, 0)
-        self.scroll_layout.setSpacing(20)
-        
-        # Summary Card
-        self.summary_card = QFrame()
-        self.summary_card.setObjectName("DetailCard")
-        self.summary_layout = QVBoxLayout(self.summary_card)
-        self.summary_label = QLabel("基本信息")
-        self.summary_label.setStyleSheet("font-weight: bold; color: #76b900; font-size: 16px;")
-        self.summary_layout.addWidget(self.summary_label)
-        
-        self.summary_table = QTableWidget()
-        self.summary_table.setColumnCount(2)
-        self.summary_table.verticalHeader().setVisible(False)
-        self.summary_table.horizontalHeader().setVisible(False)
-        self.summary_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.summary_table.setFixedHeight(200)
-        self.summary_layout.addWidget(self.summary_table)
-        self.scroll_layout.addWidget(self.summary_card)
-
-        # Health Advice Card
-        self.advice_card = QFrame()
-        self.advice_card.setObjectName("DetailCard")
-        self.advice_layout = QVBoxLayout(self.advice_card)
-        self.advice_title = QLabel("健康状态总结与建议")
-        self.advice_title.setStyleSheet("font-weight: bold; color: #76b900; font-size: 16px;")
-        self.advice_layout.addWidget(self.advice_title)
-        
-        self.advice_text = QLabel("正在分析健康数据...")
-        self.advice_text.setWordWrap(True)
-        self.advice_text.setStyleSheet("color: #ffffff; line-height: 1.5; font-size: 14px; padding: 10px;")
-        self.advice_layout.addWidget(self.advice_text)
-        self.scroll_layout.addWidget(self.advice_card)
-        
-        # SMART Attributes Card
-        self.smart_card = QFrame()
-        self.smart_card.setObjectName("DetailCard")
-        self.smart_layout = QVBoxLayout(self.smart_card)
-        self.smart_title = QLabel("SMART 详细参数")
-        self.smart_title.setStyleSheet("font-weight: bold; color: #76b900; font-size: 16px;")
-        self.smart_layout.addWidget(self.smart_title)
-        
-        self.table = QTableWidget()
-        self.table.setColumnCount(6)
-        self.table.setHorizontalHeaderLabels(["ID", "属性名称", "中文说明", "当前值", "最差值", "原始数据"])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setMinimumHeight(400)
-        self.smart_layout.addWidget(self.table)
-        self.scroll_layout.addWidget(self.smart_card)
-        
-        self.scroll_layout.addStretch()
-        scroll.setWidget(self.scroll_content)
-        self.detail_layout.addWidget(scroll)
-
-        # Rebuild the screen into a clear desktop information architecture while
-        # retaining the established widgets and their signal connections.
-        self._apply_formal_layout(scroll)
-
-        # Tray Icon Setup
-        logging.info("正在设置系统托盘...")
+        self._build_layout()
+        self._install_shortcuts()
         self.setup_tray()
+        self.current_disk_serial = None
+        self.current_disk_index = None
+        self.current_disk_model = None
+        self.current_disk_managed = False
 
-        self.current_disk_serial = None # Track currently selected disk
+        if self._preview:
+            self._init_preview_runtime()
+        else:
+            self._init_production_runtime()
 
-        # 开机恢复（兜底）：旧版本可能留下离线/隔离记录；当前关机路径只做深度休眠。
+        logging.debug("MainWindow 初始化完成")
+
+    def _build_layout(self):
+        central = QWidget()
+        central.setObjectName("CentralWidget")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(8)
+
+        self.service_banner = QLabel("")
+        self.service_banner.setObjectName("Banner")
+        self.service_banner.setWordWrap(True)
+        self.service_banner.setVisible(False)
+        self.service_warning_label = self.service_banner
+        root.addWidget(self.service_banner)
+
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+        self.refresh_btn = QPushButton("刷新列表")
+        self.refresh_btn.setToolTip("重新枚举已连接的硬盘（不读取 SMART，不唤醒休眠盘）。")
+        self.health_btn = QPushButton("重新检测健康")
+        self.health_btn.setToolTip("读取已管理硬盘的 SMART 健康数据。可能唤醒已休眠的盘。")
+        self.cancel_health_btn = QPushButton("取消剩余检测")
+        self.cancel_health_btn.setEnabled(False)
+        self.cancel_health_btn.setVisible(False)
+        self.shortcut_hint = QLabel("F5 刷新列表 · Ctrl+Shift+R 重检健康")
+        self.shortcut_hint.setObjectName("ToolbarHint")
+        toolbar.addWidget(self.refresh_btn)
+        toolbar.addWidget(self.health_btn)
+        toolbar.addWidget(self.cancel_health_btn)
+        toolbar.addWidget(self.shortcut_hint)
+        toolbar.addStretch()
+        self.unmanaged_hint = QLabel("")
+        self.unmanaged_hint.setObjectName("UnmanagedHint")
+        self.unmanaged_hint.setVisible(False)
+        self.settings_btn = QPushButton("设置")
+        self.settings_btn.setObjectName("SettingsButton")
+        toolbar.addWidget(self.unmanaged_hint)
+        toolbar.addWidget(self.settings_btn)
+        root.addLayout(toolbar)
+
+        self.status_label = QLabel("正在发现已连接的硬盘…")
+        self.status_label.setObjectName("StatusLine")
+        root.addWidget(self.status_label)
+
+        self.health_progress = QProgressBar()
+        self.health_progress.setVisible(False)
+        self.health_progress.setTextVisible(True)
+        root.addWidget(self.health_progress)
+
+        self.disk_sidebar = SlotTable()
+        self.sidebar = self.disk_sidebar
+        self.sidebar_container = self.disk_sidebar
+        self.slot_table = self.disk_sidebar
+        self._whitelist_checkboxes = {}
+        self.logo_label = None
+        self.disk_list_title = None
+        self.disk_list_hint = self.unmanaged_hint
+        self.disk_sidebar.row_selected.connect(self._on_sidebar_disk)
+        self.disk_sidebar.restore_slot.connect(self._reactivate_slot_from_row)
+        self.disk_sidebar.eject_row.connect(self._eject_from_row)
+        self.disk_sidebar.open_history.connect(self._open_slot_history)
+        root.addWidget(self.disk_sidebar, 1)
+
+        self.inspector = InspectorPane()
+        self.overview = self.inspector
+        self.inspector.sleep_clicked.connect(self.on_spin_down_clicked)
+        self.inspector.eject_clicked.connect(self.on_eject_clicked)
+        self.inspector.manage_toggled.connect(self._on_inspector_manage)
+        self.inspector.open_history.connect(self._open_slot_history)
+        root.addWidget(self.inspector, 0)
+
+        self.settings_dialog = SettingsDialog(self)
+        self.settings_pane = self.settings_dialog.pane
+        sp = self.settings_pane
+        self.reactivate_btn = sp.reactivate_btn
+        self.interval_container = sp.interval_container
+        self.interval_label = sp.interval_label
+        self.interval_slider = sp.interval_slider
+        self.sleep_timer_container = sp.sleep_timer_container
+        self.sleep_timer_label = sp.sleep_timer_label
+        self.sleep_timer_slider = sp.sleep_timer_slider
+        self.autostart_checkbox = sp.autostart_checkbox
+        self.shutdown_eject_checkbox = sp.shutdown_eject_checkbox
+        self.spindown_patch_checkbox = sp.spindown_patch_checkbox
+        self.windows_sleep_hint = sp.windows_sleep_hint
+        self.tray_eject_hint = sp.tray_eject_hint
+        self.check_update_btn = sp.check_update_btn
+        self.export_logs_btn = sp.export_logs_btn
+        self.refresh_warning = sp.refresh_warning
+        self._settings_service_warning = sp.service_warning_label
+
+        self.title_label = self.inspector.title_label
+        self.spin_down_button = self.inspector.spin_down_button
+        self.eject_button = self.inspector.eject_button
+        self.summary_table = self.inspector.summary_table
+        self.summary_label = self.inspector.summary_label
+        self.advice_card = self.inspector.advice_card
+        self.advice_title = self.inspector.advice_title
+        self.advice_text = self.inspector.advice_text
+        self.smart_title = self.inspector.smart_title
+        self.table = self.inspector.table
+        self.tabs = None
+
+        self.refresh_btn.clicked.connect(self.on_list_refresh_clicked)
+        self.health_btn.clicked.connect(self.on_health_recheck_clicked)
+        self.cancel_health_btn.clicked.connect(self.on_cancel_health)
+        self.settings_btn.clicked.connect(self._open_settings)
+        self.reactivate_btn.clicked.connect(lambda *_: self.on_reactivate_clicked())
+        sp.interval_changed.connect(self.on_interval_changed)
+        sp.interval_committed.connect(self.on_interval_set)
+        sp.sleep_changed.connect(self.on_sleep_timer_changed)
+        sp.sleep_committed.connect(self.on_sleep_timer_set)
+        sp.autostart_changed.connect(self.on_autostart_changed)
+        sp.shutdown_eject_changed.connect(self.on_shutdown_eject_changed)
+        sp.spindown_patch_changed.connect(self.on_spindown_patch_changed)
+        sp.check_update.connect(self.on_check_update_clicked)
+        sp.export_logs.connect(self.export_logs)
+
+        for box in (self.autostart_checkbox, self.shutdown_eject_checkbox, self.spindown_patch_checkbox):
+            box.blockSignals(True)
+        try:
+            self.autostart_checkbox.setChecked(self.config_manager.is_autostart_enabled())
+        except Exception:
+            pass
+        try:
+            self.shutdown_eject_checkbox.setChecked(self.config_manager.get_shutdown_eject())
+            self.spindown_patch_checkbox.setChecked(self.config_manager.get_safe_remove_spindown())
+        except Exception:
+            pass
+        for box in (self.autostart_checkbox, self.shutdown_eject_checkbox, self.spindown_patch_checkbox):
+            box.blockSignals(False)
+
+    def _open_settings(self):
+        self._apply_shutdown_service_warning()
+        self.settings_dialog.exec()
+
+    def set_health_busy(self, busy, text="", done=0, total=0):
+        self.health_btn.setEnabled(not busy)
+        self.cancel_health_btn.setVisible(busy)
+        self.cancel_health_btn.setEnabled(busy)
+        self.health_progress.setVisible(busy and total > 0)
+        if total > 0:
+            self.health_progress.setMaximum(total)
+            self.health_progress.setValue(done)
+        if text:
+            self.set_status(text)
+        if busy:
+            self.health_btn.setText("正在检测健康…")
+        else:
+            self.health_btn.setText("重新检测健康")
+
+    def _eject_from_row(self, item, disk):
+        if item is not None:
+            self.sidebar.setCurrentItem(item)
+        if disk:
+            self._render_details(disk, force_full=False)
+        self.on_eject_clicked()
+
+    def _on_inspector_manage(self, disk, managed_id, checked):
+        item = self.disk_sidebar._items.get(row_key(disk)) if disk else None
+        if item is None:
+            item = self.sidebar.currentItem()
+        self._on_whitelist_changed(item, managed_id, checked)
+
+    def _install_shortcuts(self):
+        QShortcut(QKeySequence("F5"), self, self.on_list_refresh_clicked)
+        QShortcut(QKeySequence("Ctrl+R"), self, self.on_list_refresh_clicked)
+        QShortcut(QKeySequence("Ctrl+Shift+R"), self, self.on_health_recheck_clicked)
+        QShortcut(QKeySequence("Ctrl+E"), self, self.on_eject_clicked)
+        QShortcut(QKeySequence("Ctrl+Tab"), self, self._open_settings)
+        QShortcut(QKeySequence("Ctrl+PgDown"), self, self._open_settings)
+        QShortcut(QKeySequence("Ctrl+M"), self, self._toggle_whitelist_shortcut)
+        self.disk_sidebar.table.setFocusPolicy(Qt.StrongFocus)
+        self.refresh_btn.setFocusPolicy(Qt.StrongFocus)
+        self.health_btn.setFocusPolicy(Qt.StrongFocus)
+        self.eject_button.setFocusPolicy(Qt.StrongFocus)
+        self.setTabOrder(self.disk_sidebar.table, self.refresh_btn)
+        self.setTabOrder(self.refresh_btn, self.health_btn)
+        self.setTabOrder(self.health_btn, self.eject_button)
+        self.setTabOrder(self.eject_button, self.settings_btn)
+
+    def _toggle_tabs(self):
+        self._open_settings()
+
+    def _toggle_whitelist_shortcut(self):
+        box = self.inspector.manage_checkbox
+        if box.isVisible() and box.isEnabled():
+            box.toggle()
+
+    def _init_production_runtime(self):
         try:
             from src.core.shutdown_service import bring_all_external_disks_online
             if not self.config_manager.config.get("eject_quarantine"):
@@ -1058,292 +380,164 @@ class MainWindow(QMainWindow):
             else:
                 logging.warning("存在未完成弹出隔离记录，跳过自动恢复在线")
         except Exception as e:
-            logging.warning(f"开机恢复外置盘失败: {e}")
+            logging.warning("开机恢复外置盘失败: %s", e)
 
-        # Start Monitor Service
-        logging.info("正在启动监控服务线程...")
         self.monitor_service = MonitorService(
             callback_notify=self.show_notification,
-            callback_update_ui=self.emit_update_signal
+            callback_update_ui=self.emit_update_signal,
+        )
+        self.monitor_service.callback_smart_progress = (
+            lambda info: self._health_progress_signal.emit(dict(info))
         )
         self.monitor_service.start()
 
-        # Windows 原生托盘弹出不由本程序接管；停转与弹出统一从 GUI 发起。
+        self.spindown_patcher = SafeRemovalPatcher()
+        self.spindown_patcher.enabled = bool(self.config_manager.get_safe_remove_spindown())
+        self.spindown_patcher.monitor_service = self.monitor_service
+        self.spindown_patcher.on_native_request = self._on_native_eject
+        self._register_spindown_patcher()
 
-        # 关机/休眠与界面的“立即休眠”使用同一深度休眠路径。
         self.shutdown_guard = ShutdownGuard(
             config_manager=self.config_manager,
             monitor_service=self.monitor_service,
         )
-
-        # 正式版常驻设置：启动即注册开机自启动，并固化关机与弹出保护开关。
         try:
             if not self.config_manager.is_autostart_enabled():
                 if self.config_manager.set_autostart(True):
-                    logging.info("已自动注册开机自启动")
+                    logging.debug("已自动注册开机自启动")
             self.config_manager.set_shutdown_eject(True)
             self.config_manager.set_safe_remove_spindown(True)
         except Exception as e:
-            logging.warning(f"常驻保护配置失败: {e}")
+            logging.warning("常驻保护配置失败: %s", e)
 
-        # 关机最终停转必须由 LocalSystem PRESHUTDOWN 服务完成。
-        # WM_QUERYENDSESSION 只负责冻结后台访问；此时 Windows 仍可能在应用退出后
-        # 刷新卷，若在这里直接 SLEEP，后续收尾会把硬盘重新唤醒。
         try:
-            import sys
             from src.core.shutdown_service import ensure_service_installed_and_running
             self._shutdown_svc_available = bool(
                 ensure_service_installed_and_running(sys.executable)
             )
             if self._shutdown_svc_available:
-                logging.info("关机停转服务已就绪（PRESHUTDOWN，临时离线后 SLEEP）")
+                logging.debug("关机停转服务已就绪（PRESHUTDOWN，临时离线后 SLEEP）")
             else:
                 logging.warning("关机停转服务不可用，关机时将使用 GUI 兜底路径")
         except Exception as e:
             self._shutdown_svc_available = False
-            logging.warning(f"注册关机停转服务失败，关机时将使用 GUI 兜底路径: {e}")
-
-        # 保存物理盘与白名单快照，供日志核对和启动后的状态恢复使用。
+            logging.warning("注册关机停转服务失败，关机时将使用 GUI 兜底路径: %s", e)
+        self._apply_shutdown_service_warning()
         self._write_shutdown_disks_snapshot()
         self._svc_snapshot_timer = QTimer(self)
         self._svc_snapshot_timer.setInterval(60000)
         self._svc_snapshot_timer.timeout.connect(self._write_shutdown_disks_snapshot)
         self._svc_snapshot_timer.start()
+        self.set_status("监控服务运行中，正在列举已连接的硬盘…")
 
-        self.status_label.setText("监控服务运行中 (系统日志实时监控)")
-        logging.info("MainWindow 初始化完成")
+    def _init_preview_runtime(self):
+        from types import SimpleNamespace
 
-    def _apply_formal_layout(self, legacy_scroll):
-        """Arrange existing controls by task: select, inspect, act, configure."""
-        self.sidebar_container.setFixedWidth(330)
-        self.sidebar_container.setStyleSheet(
-            "background-color: #1a1a1a; border-right: 1px solid #2d2d2d;"
-        )
-        self.logo_label.setContentsMargins(0, 14, 0, 10)
-        self.logo_label.setMaximumHeight(92)
-        self.disk_list_title.setText("硬盘列表")
-        self.disk_list_title.setStyleSheet(
-            "color: #ffffff; font-size: 18px; font-weight: bold; padding: 8px 16px 2px 16px;"
-        )
-        self.disk_list_hint.setText("勾选硬盘前的“纳入管理”，程序才会读取状态或执行休眠、弹出。")
-        self.disk_list_hint.setStyleSheet(
-            "color: #aaaaaa; font-size: 13px; padding: 2px 16px 10px 16px;"
-        )
-        self.sidebar.setSpacing(4)
-        self.sidebar.setStyleSheet("""
-            QListWidget { background: #1a1a1a; border: none; outline: none; }
-            QListWidget::item { background: #262626; border: 1px solid #2d2d2d;
-                                border-radius: 6px; margin: 3px 8px; }
-            QListWidget::item:selected { background: #333333; border: 1px solid #9147ff; }
-            QListWidget::item:hover { background: #2d2d2d; }
-        """)
+        class PreviewMonitor:
+            def __init__(self, window, rows):
+                self.window = window
+                self.cached_disks = []
+                self.sleeping_disks = set()
+                self.eject_quarantine = set()
+                self.removal_pending = threading.Event()
+                self.shutdown_mode = False
+                self.running = True
+                self.scan_lock = threading.RLock()
+                self._rows = list(rows or [])
+                self.config_manager = window.config_manager
 
-        # Maintenance and protection controls belong to Settings, not the disk picker.
-        self.settings_container.hide()
-        legacy_scroll.hide()
-        while self.detail_layout.count():
-            self.detail_layout.takeAt(0)
-        self.detail_layout.setContentsMargins(28, 24, 28, 24)
-        self.detail_layout.setSpacing(16)
+            def start(self):
+                return None
 
-        self.shutdown_notice = QFrame()
-        self.shutdown_notice.setObjectName("ShutdownNotice")
-        self.shutdown_notice.setStyleSheet("""
-            QFrame#ShutdownNotice { background: #2a2116; border: 1px solid #725124; border-radius: 8px; }
-            QLabel#NoticeTitle { color: #ffd18b; font-size: 14px; font-weight: bold; }
-            QLabel#NoticeText { color: #e0c49a; font-size: 13px; }
-        """)
-        notice_layout = QHBoxLayout(self.shutdown_notice)
-        notice_layout.setContentsMargins(16, 11, 16, 11)
-        notice_layout.setSpacing(14)
-        notice_mark = QLabel("!")
-        notice_mark.setAlignment(Qt.AlignCenter)
-        notice_mark.setFixedSize(30, 30)
-        notice_mark.setStyleSheet(
-            "background: #d9942b; color: #17110a; border-radius: 15px; font-size: 18px; font-weight: 700;"
-        )
-        notice_text_layout = QVBoxLayout()
-        notice_text_layout.setSpacing(2)
-        notice_title = QLabel("关机前，请先保存文件，等待传输完成")
-        notice_title.setObjectName("NoticeTitle")
-        notice_text = QLabel("① 保存正在编辑的文件，并关闭使用这些文件的软件。② 等待硬盘柜上的复制、移动、下载和备份完成，再点击 Windows“关机”。程序会向勾选“纳入管理”的硬盘发送休眠命令。")
-        notice_text.setObjectName("NoticeText")
-        notice_text.setWordWrap(True)
-        notice_text_layout.addWidget(notice_title)
-        notice_text_layout.addWidget(notice_text)
-        notice_layout.addWidget(notice_mark, 0, Qt.AlignVCenter)
-        notice_layout.addLayout(notice_text_layout, 1)
-        self.detail_layout.addWidget(self.shutdown_notice)
+            def stop(self):
+                self.running = False
 
-        header_card = QFrame()
-        header_card.setObjectName("Card")
-        header_layout = QHBoxLayout(header_card)
-        header_layout.setContentsMargins(20, 16, 20, 16)
-        header_layout.setSpacing(18)
-        identity_layout = QVBoxLayout()
-        identity_layout.setSpacing(5)
-        self.title_label.setText("请选择一块硬盘")
-        self.title_label.setStyleSheet("")
-        self.status_label.setText("等待硬盘状态")
-        self.status_label.setStyleSheet("")
-        identity_layout.addWidget(self.title_label)
-        identity_layout.addWidget(self.status_label)
-        header_layout.addLayout(identity_layout, 1)
+            def get_slot_view(self, present_rows=None):
+                present_keys = {
+                    (r.get("slot_key") or r.get("slot_id") or "")
+                    for r in (present_rows or []) if r.get("slot_missing")
+                }
+                placeholders, hidden = [], []
+                for row in self._rows:
+                    if row.get("_hidden"):
+                        hidden.append(row)
+                        continue
+                    if row.get("slot_missing"):
+                        key = row.get("slot_key") or row.get("slot_id") or ""
+                        if key not in present_keys:
+                            placeholders.append(row)
+                return {"rows": placeholders, "hidden": hidden}
 
-        action_layout = QHBoxLayout()
-        action_layout.setSpacing(10)
-        self.spin_down_button.setText("立即休眠")
-        self.spin_down_button.setObjectName("SecondaryAction")
-        self.spin_down_button.setStyleSheet("")
-        self.spin_down_button.setFixedWidth(150)
-        self.eject_button.setText("停转并安全弹出")
-        self.eject_button.setObjectName("PrimaryAction")
-        self.eject_button.setStyleSheet("")
-        self.eject_button.setFixedWidth(190)
-        action_layout.addWidget(self.spin_down_button)
-        action_layout.addWidget(self.eject_button)
-        header_layout.addLayout(action_layout)
-        self.detail_layout.addWidget(header_card)
+            def rescan_devices(self, reason="preview"):
+                if self.window:
+                    # Inventory only: keep loading status for managed disks without SMART.
+                    self.window.emit_update_signal(self._inventory_rows())
+                return {"ok": True, "total": len(self._rows), "skipped": None}
 
-        self.main_tabs = QTabWidget()
-        self.main_tabs.setDocumentMode(True)
+            def _inventory_rows(self):
+                out = []
+                for row in self._rows:
+                    if row.get("slot_missing") or row.get("_hidden") or row.get("slot_summary"):
+                        continue
+                    item = dict(row)
+                    if item.get("managed") and item.get("status") not in ("Sleeping",):
+                        item["status"] = "待检测"
+                        item["attributes"] = []
+                        item["temp"] = "N/A"
+                    out.append(item)
+                return out
 
-        overview_tab = QWidget()
-        overview_tab_layout = QVBoxLayout(overview_tab)
-        overview_tab_layout.setContentsMargins(0, 14, 0, 0)
-        overview_scroll = QScrollArea()
-        overview_scroll.setWidgetResizable(True)
-        overview_scroll.setFrameShape(QFrame.NoFrame)
-        overview_scroll.setStyleSheet("background: transparent;")
-        overview_content = QWidget()
-        overview_content_layout = QVBoxLayout(overview_content)
-        overview_content_layout.setContentsMargins(0, 0, 6, 0)
-        overview_content_layout.setSpacing(14)
-        self.summary_card.setObjectName("Card")
-        self.summary_layout.setContentsMargins(18, 16, 18, 18)
-        self.summary_label.setStyleSheet("color: #76b900; font-size: 16px; font-weight: bold;")
-        self.summary_table.setFixedHeight(220)
-        overview_content_layout.addWidget(self.summary_card)
-        self.advice_card.setObjectName("Card")
-        self.advice_layout.setContentsMargins(18, 16, 18, 18)
-        self.advice_title.setStyleSheet("color: #76b900; font-size: 16px; font-weight: bold;")
-        self.advice_text.setStyleSheet("color: #ffffff; font-size: 14px; padding: 6px 2px;")
-        overview_content_layout.addWidget(self.advice_card)
-        overview_content_layout.addStretch()
-        overview_scroll.setWidget(overview_content)
-        overview_tab_layout.addWidget(overview_scroll)
-        self.main_tabs.addTab(overview_tab, "概览")
+            def check_all_smart(self, force=False, target_disks=None):
+                if getattr(self, "_busy", False):
+                    return {"busy": True, "skipped": "lock_timeout"}
+                rows = [dict(r) for r in self._rows if not r.get("_hidden")]
+                if self.window:
+                    self.window.emit_update_signal(rows)
+                return {"ok": True, "skipped": None}
 
-        smart_tab = QWidget()
-        smart_tab_layout = QVBoxLayout(smart_tab)
-        smart_tab_layout.setContentsMargins(0, 14, 0, 0)
-        self.smart_card.setObjectName("Card")
-        self.smart_layout.setContentsMargins(18, 16, 18, 18)
-        self.smart_title.setStyleSheet("color: #76b900; font-size: 16px; font-weight: bold;")
-        self.table.setMinimumHeight(430)
-        smart_tab_layout.addWidget(self.smart_card)
-        self.main_tabs.addTab(smart_tab, "SMART 参数")
+            def request_cancel_smart(self):
+                return None
 
-        settings_tab = QWidget()
-        settings_tab_layout = QVBoxLayout(settings_tab)
-        settings_tab_layout.setContentsMargins(0, 14, 0, 0)
-        settings_scroll = QScrollArea()
-        settings_scroll.setWidgetResizable(True)
-        settings_scroll.setFrameShape(QFrame.NoFrame)
-        settings_scroll.setStyleSheet("background: transparent;")
-        settings_content = QWidget()
-        settings_layout = QVBoxLayout(settings_content)
-        settings_layout.setContentsMargins(0, 0, 6, 0)
-        settings_layout.setSpacing(14)
+        rows = list(self._preview_data or [])
+        self.monitor_service = PreviewMonitor(self, rows)
+        self.shutdown_guard = SimpleNamespace(process_smart_data=lambda *_: None)
+        self.spindown_patcher = SimpleNamespace(
+            enabled=False, finish_managed=lambda *_: None, native_ready=lambda *_: True)
+        self._shutdown_svc_available = False
+        self._apply_shutdown_service_warning()
+        # Startup: inventory first (loading health), then fill SMART asynchronously.
+        QTimer.singleShot(0, lambda: self.monitor_service.rescan_devices("startup-inventory"))
+        QTimer.singleShot(400, lambda: self.monitor_service.check_all_smart(force=True))
+        self.set_status("预览模式：示例库存，未连接真实硬盘。")
 
-        monitor_card = QFrame()
-        monitor_card.setObjectName("Card")
-        monitor_layout = QVBoxLayout(monitor_card)
-        monitor_layout.setContentsMargins(18, 16, 18, 18)
-        monitor_layout.setSpacing(12)
-        monitor_title = QLabel("当前硬盘的监控设置")
-        monitor_title.setStyleSheet("font-size: 16px; font-weight: bold; color: #76b900;")
-        monitor_help = QLabel("这些选项仅对左侧当前选中且已纳入管理的硬盘生效。")
-        monitor_help.setStyleSheet("color: #aaaaaa; font-size: 13px;")
-        monitor_layout.addWidget(monitor_title)
-        monitor_layout.addWidget(monitor_help)
-        for container in (self.interval_container, self.sleep_timer_container):
-            container.setStyleSheet("background: transparent;")
-            monitor_layout.addWidget(container)
-        self.interval_slider.setStyleSheet("")
-        self.sleep_timer_slider.setStyleSheet("""
-            QSlider::groove:horizontal { border: 1px solid #3d3d3d; height: 8px;
-                background: #1a1a1a; margin: 2px 0; border-radius: 4px; }
-            QSlider::handle:horizontal { background: #9147ff; border: 1px solid #9147ff;
-                width: 18px; height: 18px; margin: -7px 0; border-radius: 9px; }
-        """)
-        self.interval_label.setStyleSheet("color: #aaaaaa; font-size: 14px;")
-        self.sleep_timer_label.setStyleSheet("color: #aaaaaa; font-size: 14px;")
-        settings_layout.addWidget(monitor_card)
+    # ----- status / banner (item 11) -----
+    def set_status(self, text):
+        """Transient status only — never writes the service-warning banner."""
+        if hasattr(self, "status_label") and self.status_label is not None:
+            self.status_label.setText(text or "")
 
-        protection_card = QFrame()
-        protection_card.setObjectName("Card")
-        protection_layout = QVBoxLayout(protection_card)
-        protection_layout.setContentsMargins(18, 16, 18, 18)
-        protection_layout.setSpacing(10)
-        protection_title = QLabel("保护状态")
-        protection_title.setStyleSheet("font-size: 16px; font-weight: bold; color: #76b900;")
-        protection_layout.addWidget(protection_title)
-        self.autostart_checkbox.setText("随 Windows 启动")
-        self.shutdown_eject_checkbox.setText("关机或系统休眠时，休眠已管理硬盘")
-        self.spindown_patch_checkbox.setText("安全弹出前先停转硬盘")
-        for checkbox in (self.autostart_checkbox, self.shutdown_eject_checkbox,
-                         self.spindown_patch_checkbox):
-            checkbox.setStyleSheet("color: #aaaaaa; font-size: 14px; padding: 3px;")
-            protection_layout.addWidget(checkbox)
-        self.windows_sleep_hint.setText(
-            "关机休眠采用与“立即休眠”相同的深度休眠命令。程序只处理左侧已纳入管理的硬盘。"
-        )
-        self.windows_sleep_hint.setStyleSheet(
-            "color: #999999; font-size: 13px; padding: 6px 2px;"
-        )
-        protection_layout.addWidget(self.windows_sleep_hint)
-        settings_layout.addWidget(protection_card)
-
-        maintenance_card = QFrame()
-        maintenance_card.setObjectName("Card")
-        maintenance_layout = QVBoxLayout(maintenance_card)
-        maintenance_layout.setContentsMargins(18, 16, 18, 18)
-        maintenance_layout.setSpacing(10)
-        maintenance_title = QLabel("应用维护")
-        maintenance_title.setStyleSheet("font-size: 16px; font-weight: bold; color: #76b900;")
-        maintenance_layout.addWidget(maintenance_title)
-        maintenance_buttons = QHBoxLayout()
-        self.refresh_btn.setText("刷新硬盘状态")
-        self.refresh_btn.setStyleSheet("")
-        self.check_update_btn.setStyleSheet("")
-        self.export_logs_btn.setStyleSheet("")
-        for button in (self.refresh_btn, self.check_update_btn, self.export_logs_btn):
-            button.setFixedHeight(38)
-            maintenance_buttons.addWidget(button)
-        maintenance_layout.addLayout(maintenance_buttons)
-        self.refresh_warning.setStyleSheet("color: #999999; font-size: 12px;")
-        maintenance_layout.addWidget(self.refresh_warning)
-        settings_layout.addWidget(maintenance_card)
-        settings_layout.addStretch()
-        settings_scroll.setWidget(settings_content)
-        settings_tab_layout.addWidget(settings_scroll)
-        self.main_tabs.addTab(settings_tab, "设置")
-
-        self.detail_layout.addWidget(self.main_tabs, 1)
+    def _apply_shutdown_service_warning(self):
+        message = shutdown_service_warning(bool(getattr(self, "_shutdown_svc_available", False)))
+        for label in (getattr(self, "service_banner", None),
+                      getattr(self, "_settings_service_warning", None)):
+            if label is None:
+                continue
+            if message:
+                label.setText(message)
+                label.setVisible(True)
+            else:
+                label.setText("")
+                label.setVisible(False)
+        if message and not hasattr(self, "service_banner"):
+            logging.warning(message)
 
     def _write_shutdown_disks_snapshot(self):
-        """把物理盘清单与休眠名单写入共享快照，供日志核对使用。"""
         try:
-            import json
-            from src.utils.paths import get_base_path
+            from src.core.disk_whitelist import disk_id
             cached = self._cached_disks_snapshot()
             sleeping = []
-            if hasattr(self, 'monitor_service') and self.monitor_service:
-                sleeping = sorted(
-                    getattr(self.monitor_service, 'sleeping_disks', set()) or set()
-                )
-            from src.core.disk_whitelist import disk_id
+            if hasattr(self, "monitor_service") and self.monitor_service:
+                sleeping = sorted(getattr(self.monitor_service, "sleeping_disks", set()) or set())
             allowed = self.config_manager.get_managed_disk_whitelist()
             data = {
                 "written_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1362,94 +556,84 @@ class MainWindow(QMainWindow):
                 ],
             }
             path = os.path.join(get_base_path(), "shutdown_disks.json")
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-            os.replace(tmp, path)
+            atomic_write_json(path, data, indent=None)
         except Exception as e:
-            logging.warning(f"写关机服务共享磁盘清单失败: {e}")
+            logging.warning("写关机服务共享磁盘清单失败: %s", e)
 
     def emit_update_signal(self, data):
         self.update_data_signal.emit(data)
 
-    HINT_NORMAL_TEXT = "勾选硬盘前的“纳入管理”，程序才会读取状态或执行休眠、弹出。"
-    HINT_NORMAL_STYLE = "color: #aaaaaa; font-size: 13px; padding: 2px 16px 10px 16px;"
-    HINT_WARN_STYLE = "color: #ffcc66; font-size: 13px; font-weight: bold; padding: 2px 16px 10px 16px;"
-
     def _update_unmanaged_hint(self, data):
-        """未纳入管理的外置盘：在侧栏明确提示「关机时不会停转它们」。
-
-        为什么需要：白名单按 pnp_id|桥接序列号 记录，换硬盘柜/换 USB 口/换盘位后
-        会整体失效。此时关机停转是"静默不做任何事"——只在关机服务日志里留一行
-        WARNING，用户根本看不到（本机实测：关机时 10 个设备全不匹配，一次也没停转）。
-        """
-        if not hasattr(self, "disk_list_hint"):
+        if not hasattr(self, "disk_sidebar"):
             return
         try:
             unmanaged = unmanaged_external_disks(
                 [row for row in data if not row.get("slot_missing")],
                 self.config_manager.get_managed_disk_whitelist())
         except Exception as exc:
-            logging.warning(f"统计未纳入管理的外置盘失败: {exc}")
+            logging.debug("统计未纳入管理的外置盘失败: %s", exc)
             return
-
         if not unmanaged:
-            self.disk_list_hint.setText(self.HINT_NORMAL_TEXT)
-            self.disk_list_hint.setStyleSheet(self.HINT_NORMAL_STYLE)
+            self.unmanaged_hint.setText("")
+            self.unmanaged_hint.setVisible(False)
+            self.unmanaged_hint.setToolTip(self.HINT_NORMAL_TEXT)
             self._unmanaged_hint_key = ()
             return
-
         names = "、".join((d.get("model") or "未知型号")[:20] for d in unmanaged[:3])
-        suffix = f" 等 {len(unmanaged)} 块" if len(unmanaged) > 3 else ""
-        self.disk_list_hint.setText(
-            f"⚠ 有 {len(unmanaged)} 块外置硬盘未纳入管理（{names}{suffix}）："
-            f"关机时不会为它们停转，也不读取健康状态。勾选“纳入管理”后生效。"
+        suffix = " 等 %d 块" % len(unmanaged) if len(unmanaged) > 3 else ""
+        self.unmanaged_hint.setText("%d 块外置盘未纳入管理" % len(unmanaged))
+        self.unmanaged_hint.setVisible(True)
+        self.unmanaged_hint.setToolTip(
+            "有 %d 块外置硬盘未纳入管理（%s%s）："
+            "关机时不会为它们停转，也不读取健康状态。在检查区勾选“纳入管理”后生效。"
+            % (len(unmanaged), names, suffix)
         )
-        self.disk_list_hint.setStyleSheet(self.HINT_WARN_STYLE)
-
         key = tuple(sorted(d.get("managed_id") or "" for d in unmanaged))
         if self._unmanaged_hint_key != key:
             self._unmanaged_hint_key = key
             try:
                 self.show_notification(
                     "硬盘柜管理提示",
-                    f"检测到 {len(unmanaged)} 块外置硬盘未纳入管理，关机时不会被停转。\n"
-                    f"如需在关机时停转它们，请在左侧列表勾选“纳入管理”。",
+                    "检测到 %d 块外置硬盘未纳入管理，关机时不会被停转。\n"
+                    "如需在关机时停转它们，请选中该盘并在检查区勾选“纳入管理”。" % len(unmanaged),
                 )
             except Exception as exc:
-                logging.warning(f"未纳入管理提示发送失败: {exc}")
+                logging.debug("未纳入管理提示发送失败: %s", exc)
 
     @Slot(list)
     def handle_data_update(self, data):
-        logging.info(f"UI 收到数据更新: {len(data)} 条记录")
+        logging.debug("UI 收到数据更新: %s 条记录", len(data or []))
+        self._pending_ui_data = list(data or [])
+        if not self._ui_coalesce_timer.isActive():
+            self._ui_coalesce_timer.start()
 
-        # 核对“不安全关机数”(C0)：本次开机首次读到某盘时与上次关机前的记录对比，
-        # 增量 0 = 上次关机是安全关机（新停转策略生效）。同时持续刷新基线。
+    def _flush_pending_ui(self):
+        data = self._pending_ui_data
+        self._pending_ui_data = None
+        if data is None:
+            return
+        self._apply_disk_data(data)
+
+    def _apply_disk_data(self, data):
         try:
-            if hasattr(self, 'shutdown_guard'):
+            if hasattr(self, "shutdown_guard"):
                 self.shutdown_guard.process_smart_data(data)
         except Exception as e:
-            logging.warning(f"关机安全性核对失败: {e}")
-
-        # 每次数据更新都刷新共享磁盘清单（首次启动时 cached_disks 还没就绪，
-        # 只靠 60 秒定时器会在开机后一段时间内拿到空清单）
+            logging.debug("关机安全性核对失败: %s", e)
         try:
             self._write_shutdown_disks_snapshot()
         except Exception as e:
-            logging.warning(f"刷新关机服务共享清单失败: {e}")
-        
-        # 0. 按槽位显示（v1.3.95）：把"已知但当前不在位"的槽位补成占位行，
-        #    这样被安全弹出卸载的槽位仍然有行、可以选中并点「重新识别此盘位」。
+            logging.debug("刷新关机服务共享清单失败: %s", e)
+
         try:
             slot_view = self.monitor_service.get_slot_view(data)
             placeholders = slot_view.get("rows") or []
             self._hidden_slot_rows = slot_view.get("hidden") or []
             if placeholders:
                 data = list(data) + placeholders
-                logging.info("界面补充 %d 个可恢复槽位: %s", len(placeholders),
-                             [p.get("slot_key") for p in placeholders])
+                logging.debug("界面补充 %d 个可恢复槽位: %s", len(placeholders),
+                              [p.get("slot_key") for p in placeholders])
             if self._hidden_slot_rows:
-                # 其余历史槽位折叠成一行，不再一长串占满侧栏
                 data = list(data) + [{
                     "slot_summary": True, "hidden_count": len(self._hidden_slot_rows),
                     "index": None, "sort_index": 9500, "is_removable": False,
@@ -1457,161 +641,293 @@ class MainWindow(QMainWindow):
                     "model": "", "status": "",
                 }]
         except Exception as exc:
-            logging.warning("补充槽位行失败: %s", exc)
+            logging.debug("补充槽位行失败: %s", exc)
 
-        # 1. 排序：外置硬盘在前，内置硬盘在后。同一类别按物理索引排序。
-        # sorted() 是稳定的，所以我们可以先按索引排，再按是否可移动排（取反，True=0, False=1）
-        data.sort(key=lambda x: (
-            not x.get("is_removable", False),
-            x.get("sort_index", x.get("index") if x.get("index") is not None else 9000),
-        ))
-        
+        data = sort_disks(data)
+        signature = material_signature(data)
+        if signature == self._last_signature:
+            logging.debug("UI 数据无实质变化，跳过刷新")
+            return
+        self._last_signature = signature
         self.disk_data = data
         self._update_unmanaged_hint(data)
-        # 记录当前选中的硬盘序列号，以便刷新后恢复选中
-        selected_serial = None
-        current_item = self.sidebar.currentItem()
-        if current_item:
-            selected_serial = current_item.data(Qt.UserRole).get("serial")
-            
-        self.sidebar.clear()
-        self._whitelist_checkboxes = {}
-        for disk in data:
-            if disk.get("slot_summary"):
-                item = QListWidgetItem()
-                item.setData(Qt.UserRole, disk)
-                item.setSizeHint(QSize(310, 62))
-                self.sidebar.addItem(item)
-                summary_widget = QWidget()
-                summary_layout = QHBoxLayout(summary_widget)
-                summary_layout.setContentsMargins(12, 8, 12, 8)
-                summary_layout.setSpacing(10)
-                summary_label = QLabel(f"历史槽位 {disk.get('hidden_count', 0)} 个")
-                summary_label.setStyleSheet("color: #8f9bac; font-size: 13px;")
-                summary_btn = QPushButton("查看")
-                summary_btn.setFixedSize(72, 30)
-                summary_btn.setStyleSheet(
-                    "QPushButton { background:#333333; color:#dddddd; border:1px solid #555;"
-                    " border-radius:4px; font-size:12px; }"
-                    "QPushButton:hover { background:#444444; }")
-                summary_btn.clicked.connect(lambda *_: self._open_slot_history())
-                summary_layout.addWidget(summary_label, 1)
-                summary_layout.addWidget(summary_btn, 0)
-                self.sidebar.setItemWidget(item, summary_widget)
-                continue
-            model = disk.get("model", "Unknown")
-            status = disk.get("status", "Unknown")
-            is_removable = disk.get("is_removable", False)
-            slot_missing = bool(disk.get("slot_missing"))
 
-            # 侧栏用两行大字显示，避免型号和状态挤在同一行。
-            if slot_missing:
-                # 按槽位显示：槽位被安全弹出卸载/当前未插盘，仍然占一行
-                display_name = f"槽位 · 上次 {model[:18]}" if model else "槽位"
+        previous = self._selection
+        allow_first = not self._startup_painted
+        chosen = self.disk_sidebar.apply_rows(
+            data,
+            previous=previous,
+            allow_default_first=allow_first,
+            whitelist=self.config_manager.get_managed_disk_whitelist(),
+        )
+        self._startup_painted = True
+        self._selection = selection_identity(chosen) if chosen else None
+        self._render_details(chosen, force_full=False)
+        self._refresh_tray_menu()
+
+    def _on_sidebar_disk(self, disk):
+        self._selection = selection_identity(disk) if disk else None
+        self._render_details(disk, force_full=False)
+
+    def on_disk_selected(self, item):
+        disk = None
+        if item is not None and hasattr(item, "data"):
+            disk = item.data(Qt.UserRole) or {}
+        elif isinstance(item, dict):
+            disk = item
+        self._render_details(disk, force_full=True)
+
+    def _render_details(self, disk, *, force_full=False):
+        from src.core.disk_whitelist import is_external_disk
+        if not disk:
+            self.title_label.setText("选择一块硬盘")
+            self.spin_down_button.setEnabled(False)
+            self.eject_button.setEnabled(False)
+            self.current_disk_managed = False
+            self.inspector.clear()
+            return
+        if disk.get("slot_summary"):
+            self.title_label.setText("历史槽位 · %s 个" % disk.get("hidden_count", 0))
+            self.set_status("点击列表中的「查看」打开历史槽位，可恢复或清除记录")
+            self.spin_down_button.setEnabled(False)
+            self.eject_button.setEnabled(False)
+            self.current_disk_managed = False
+            self.inspector.show_disk(disk, rows=self.disk_data, whitelist=self.config_manager.get_managed_disk_whitelist(), force_full=force_full)
+            return
+
+        is_managed = (is_external_disk(disk) and
+                      disk.get("managed_id") in self.config_manager.get_managed_disk_whitelist())
+        if disk.get("slot_missing"):
+            self.title_label.setText("槽位（未识别） · 上次 %s" % (disk.get("model") or "未知硬盘"))
+            self.spin_down_button.setText("深度休眠")
+            self.spin_down_button.setEnabled(False)
+            self.eject_button.setEnabled(False)
+            self.eject_button.setToolTip("该槽位当前未识别到硬盘")
+            self.current_disk_index = None
+            self.current_disk_serial = disk.get("serial") or ""
+            self.current_disk_model = disk.get("model") or ""
+            self.current_disk_managed = is_managed
+            self.interval_slider.setEnabled(False)
+            self.sleep_timer_slider.setEnabled(False)
+            self.inspector.show_disk(disk, rows=self.disk_data, whitelist=self.config_manager.get_managed_disk_whitelist(), force_full=force_full)
+            return
+
+        self.title_label.setText(disk.get("model", "未知型号"))
+        status = disk.get("status", "")
+        if status == "Sleeping":
+            self.spin_down_button.setText("唤醒并解除黑名单")
+            self.spin_down_button.setEnabled(is_managed)
+        else:
+            self.spin_down_button.setText("深度休眠")
+            self.spin_down_button.setEnabled(is_managed)
+        if is_external_disk(disk) and is_managed:
+            self.eject_button.setEnabled(True)
+            self.eject_button.setToolTip("安全弹出并停止该外置硬盘（休眠中的硬盘也可直接弹出）")
+        else:
+            self.eject_button.setEnabled(False)
+            self.eject_button.setToolTip(
+                "请先将硬盘加入管理白名单" if not is_managed else "内置硬盘不支持安全弹出")
+        self.current_disk_index = disk.get("index")
+        self.current_disk_serial = disk.get("serial")
+        self.current_disk_model = disk.get("model")
+        self.current_disk_managed = is_managed
+        self.interval_slider.setEnabled(is_managed)
+        self.sleep_timer_slider.setEnabled(is_managed)
+
+        same = (detail_identity(disk) == getattr(self.overview, "_identity", "")) and not force_full
+        if not same:
+            interval_sec = self.config_manager.get_disk_interval(self.current_disk_serial)
+            mins = max(5, interval_sec // 60)
+            self.interval_slider.blockSignals(True)
+            self.interval_slider.setValue(mins)
+            self.interval_slider.blockSignals(False)
+            self.on_interval_changed(mins)
+            sleep_mins = self.config_manager.get_sleep_timer(self.current_disk_serial)
+            self.sleep_timer_slider.blockSignals(True)
+            self.sleep_timer_slider.setValue(sleep_mins)
+            self.sleep_timer_slider.blockSignals(False)
+            self.on_sleep_timer_changed(sleep_mins)
+            if status not in ("Healthy", "待检测", "正在读取健康信息…", "Sleeping") and mins > 60:
+                self.interval_label.setText(self.interval_label.text() + " (建议调高频率)")
+        self.inspector.show_disk(disk, rows=self.disk_data, whitelist=self.config_manager.get_managed_disk_whitelist(), force_full=force_full)
+
+    # ----- list refresh vs health recheck -----
+    def on_refresh_clicked(self):
+        """Backward-compatible name: list-only refresh (does not spin disks)."""
+        self.on_list_refresh_clicked()
+
+    def on_list_refresh_clicked(self):
+        if self._eject_active is not None or getattr(self.monitor_service, "eject_quarantine", None):
+            self.set_status("弹出事务或隔离状态尚未解除，未刷新列表。")
+            return
+        self.refresh_btn.setEnabled(False)
+        self.refresh_btn.setText("正在刷新列表…")
+        self.set_status("正在重新枚举已连接的硬盘（不读取 SMART）…")
+
+        def worker():
+            try:
+                outcome = self.monitor_service.rescan_devices(reason="manual-list-refresh") or {}
+                self._list_refresh_done_signal.emit({"ok": True, "outcome": outcome})
+            except Exception as exc:
+                logging.exception("刷新列表失败")
+                self._list_refresh_done_signal.emit({"ok": False, "error": str(exc)})
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_list_refresh_done(self, result):
+        self.refresh_btn.setEnabled(True)
+        self.refresh_btn.setText("刷新列表")
+        if result.get("ok"):
+            outcome = result.get("outcome") or {}
+            if outcome.get("skipped"):
+                self.set_status("列表刷新已跳过：%s" % outcome.get("skipped"))
             else:
-                display_name = f"{model[:30]}..." if len(model) > 30 else model
-            
-            managed_id = disk.get("managed_id") or ""
-            from src.core.disk_whitelist import is_external_disk
-            item = QListWidgetItem()
-            item.setData(Qt.UserRole, disk)
-            item.setSizeHint(QSize(310, 78))
-            
-            # 设置基本颜色（根据健康状态）；未在位槽位用琥珀色提示"要手动恢复"
-            if slot_missing:
-                base_color = QColor("#ffb300")
-            elif status == "Healthy":
-                base_color = QColor("#76b900") # Green
-            elif status == "Warning":
-                base_color = QColor("orange")
-            elif "Error" in status or "Failed" in status or status == "Critical":
-                base_color = QColor("#ffaa00") # Orange-Yellow
+                self.set_status("已刷新硬盘列表（未读取 SMART）。")
+        else:
+            QMessageBox.warning(self, "刷新列表失败", result.get("error", "未知错误"))
+
+    def on_health_recheck_clicked(self):
+        if self._eject_active is not None or getattr(self.monitor_service, "eject_quarantine", None):
+            self.set_status("弹出事务或隔离状态尚未解除，未开始健康检测。")
+            return
+        self._hardware_refresh_active = True
+        self._health_active = True
+        self.set_health_busy(True, "准备检测已管理硬盘…", 0, 0)
+        self.set_status("正在重新检测健康（可能唤醒已休眠的盘）…")
+
+        def worker():
+            try:
+                outcome = self.monitor_service.check_all_smart(force=True) or {}
+                self._refresh_done_signal.emit({"ok": True, "outcome": outcome})
+            except Exception as exc:
+                logging.exception("健康检测失败")
+                self._refresh_done_signal.emit({"ok": False, "error": str(exc)})
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_cancel_health(self):
+        mon = getattr(self, "monitor_service", None)
+        if mon is not None and hasattr(mon, "request_cancel_smart"):
+            mon.request_cancel_smart()
+        self.set_status("已请求取消剩余的健康检测。")
+
+    def _on_health_progress(self, info):
+        done = int(info.get("done") or 0)
+        total = int(info.get("total") or 0)
+        model = info.get("model") or info.get("serial") or ""
+        self.set_health_busy(
+            True, "正在检测 %s（%s/%s）" % (model, done, total), done, total)
+        self.set_status("健康检测进度 %s/%s：%s" % (done, total, model))
+
+    def _on_health_done(self, result):
+        self._hardware_refresh_active = False
+        self._health_active = False
+        self.set_health_busy(False)
+        if result.get("ok"):
+            outcome = result.get("outcome") or {}
+            if outcome.get("busy") or outcome.get("skipped") in ("busy", "lock_timeout"):
+                self.set_status("后台正在检测，本次健康检测未执行。请稍后重试。")
+            elif outcome.get("skipped") == "cancelled":
+                self.set_status("已取消剩余的健康检测。")
             else:
-                base_color = QColor("#ffffff")
-                
-            if slot_missing:
-                ata = disk.get("slot_ata_serial") or ""
-                item.setToolTip(
-                    "该槽位当前未被系统识别（可能是上次安全弹出后卸载了盘位节点，或未插盘）。\n"
-                    f"槽位身份: {disk.get('slot_id', '')}\n"
-                    f"上次硬盘: {model}" + (f"（{ata}）" if ata else "") + "\n"
-                    "选中本行后，点右侧「重新识别此盘位」即可恢复。")
-            else:
-                item.setToolTip(f"{'外置/移动设备' if is_removable else '内置硬盘'} - {model}")
-                
-            self.sidebar.addItem(item)
+                self.set_status("已完成健康检测。")
+        else:
+            QMessageBox.warning(self, "健康检测失败", result.get("error", "未知错误"))
 
-            row_widget = QWidget()
-            row_layout = QHBoxLayout(row_widget)
-            row_layout.setContentsMargins(12, 8, 12, 8)
-            row_layout.setSpacing(12)
+    def _on_refresh_done(self, result):
+        """Alias kept for older call sites."""
+        self._on_health_done(result)
 
-            checkbox = QCheckBox("纳入管理")
-            eligible = bool(managed_id) and is_external_disk(disk)
-            checkbox.setEnabled(eligible)
-            checkbox.setChecked(eligible and
-                                managed_id in self.config_manager.get_managed_disk_whitelist())
-            checkbox.setText("✓ 已管理" if checkbox.isChecked() else "纳入管理")
-            checkbox.setMinimumWidth(98)
-            checkbox.setStyleSheet("""
-                QCheckBox { color: #dddddd; font-size: 13px; font-weight: bold; spacing: 7px; }
-                QCheckBox::indicator { width: 22px; height: 22px; }
-                QCheckBox::indicator:unchecked { background: #202020; border: 2px solid #888888; border-radius: 5px; }
-                QCheckBox::indicator:checked { background: #9147ff; border: 2px solid #b17aff; border-radius: 5px; }
-                QCheckBox:disabled { color: #666666; }
-                QCheckBox::indicator:disabled { background: #222222; border-color: #444444; }
-            """)
-            checkbox.setToolTip(
-                "勾选后才执行 SMART、休眠、弹出及关机停转；未勾选时仅显示设备信息。"
-                if eligible else "仅支持可识别的 USB/UASP 外置硬盘；序列号缺失或内置磁盘不能加入白名单。")
+    def setup_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            logging.debug("系统托盘不可用（预览或无桌面环境时正常）")
+            self.tray_icon = None
+            return
+        self.tray_icon = QSystemTrayIcon(self)
+        icon_path = get_resource_path(os.path.join("assets", "icon.png"))
+        if os.path.exists(icon_path):
+            icon = QIcon(icon_path)
+        else:
+            icon = self.style().standardIcon(QStyle.SP_DriveHDIcon)
+        self.tray_icon.setIcon(icon)
+        self.tray_icon.activated.connect(self.on_tray_activated)
+        self._tray_status = QAction("状态：启动中", self)
+        self._tray_status.setEnabled(False)
+        self._tray_counts = QAction("已管理硬盘：—", self)
+        self._tray_counts.setEnabled(False)
+        self._tray_errors = QAction("关键问题：无", self)
+        self._tray_errors.setEnabled(False)
+        self._tray_hint = QAction("单击显示状态，双击打开主窗口", self)
+        self._tray_hint.setEnabled(False)
+        show_action = QAction("显示主界面", self)
+        quit_action = QAction("退出程序", self)
+        show_action.triggered.connect(self.showNormal)
+        quit_action.triggered.connect(self.quit_app)
+        tray_menu = QMenu()
+        tray_menu.addAction(self._tray_status)
+        tray_menu.addAction(self._tray_counts)
+        tray_menu.addAction(self._tray_errors)
+        tray_menu.addAction(self._tray_hint)
+        tray_menu.addSeparator()
+        tray_menu.addAction(show_action)
+        tray_menu.addSeparator()
+        tray_menu.addAction(quit_action)
+        self.tray_icon.setContextMenu(tray_menu)
+        self.tray_icon.setToolTip(
+            "疾风知硬盘柜管理程序\n单击托盘图标查看状态，双击打开主窗口。")
+        self.tray_icon.show()
+        self._refresh_tray_menu()
 
-            text_layout = QVBoxLayout()
-            text_layout.setContentsMargins(0, 0, 0, 0)
-            text_layout.setSpacing(2)
-            name_label = QLabel(display_name)
-            name_label.setStyleSheet("color: #ffffff; font-size: 16px; font-weight: bold;")
-            status_label = QLabel(status)
-            status_label.setStyleSheet(f"color: {base_color.name()}; font-size: 13px;")
-            text_layout.addWidget(name_label)
-            text_layout.addWidget(status_label)
-            if not slot_missing:
-                row_layout.addWidget(checkbox, 0, Qt.AlignVCenter)
-            if slot_missing:
-                # 槽位行：直接在行内给一个「重新识别」按钮，不用先选中再去右边找
-                slot_action = QPushButton("恢复槽位")
-                slot_action.setFixedSize(84, 34)
-                slot_action.setStyleSheet("""
-                    QPushButton { background-color: #ffb300; color: #1a1a1a; border: none;
-                                  border-radius: 4px; font-weight: bold; font-size: 12px; }
-                    QPushButton:hover { background-color: #ffc233; }
-                """)
-                slot_action.setToolTip("恢复该槽位：让 Windows 重新枚举这个盘位的设备节点（不是恢复盘内数据）")
-                slot_action.clicked.connect(
-                    lambda *_args, row=item, row_data=disk:
-                    self._reactivate_slot_from_row(row, row_data))
-            row_layout.addLayout(text_layout, 1)
-            if slot_missing:
-                row_layout.addWidget(slot_action, 0, Qt.AlignVCenter)
+    def _refresh_tray_menu(self):
+        if not getattr(self, "tray_icon", None):
+            return
+        svc = "运行中" if getattr(self, "_shutdown_svc_available", False) else "未运行"
+        if hasattr(self, "_tray_status"):
+            self._tray_status.setText("关机停转服务：%s" % svc)
+        managed = 0
+        errors = []
+        try:
+            allowed = set(self.config_manager.get_managed_disk_whitelist() or ())
+            for row in self.disk_data or []:
+                mid = row.get("managed_id") or ""
+                if mid and mid in allowed and not row.get("slot_missing"):
+                    managed += 1
+                    status = row.get("status") or ""
+                    if status in ("Warning", "Critical") or "Failed" in status or "Error" in status:
+                        errors.append("%s: %s" % (row.get("model") or mid, status))
+        except Exception:
+            pass
+        if hasattr(self, "_tray_counts"):
+            self._tray_counts.setText("已管理硬盘：%s" % managed)
+        if hasattr(self, "_tray_errors"):
+            self._tray_errors.setText(
+                "关键问题：%s" % ("；".join(errors[:3]) if errors else "无"))
+        self.tray_icon.setToolTip(
+            "疾风知硬盘柜  ·  服务%s  ·  已管理 %s 块\n单击查看状态，双击打开主窗口。"
+            % (svc, managed))
 
-            checkbox.clicked.connect(
-                lambda checked, row=item, did=managed_id: self._on_whitelist_changed(row, did, checked))
-            name_label.mousePressEvent = lambda event, row=item: self._select_disk_row(row)
-            status_label.mousePressEvent = lambda event, row=item: self._select_disk_row(row)
-            self.sidebar.setItemWidget(item, row_widget)
-            if managed_id:
-                self._whitelist_checkboxes[managed_id] = checkbox
-            
-            # 恢复选中
-            if selected_serial and disk.get("serial") == selected_serial:
-                self.sidebar.setCurrentItem(item)
-                
-        # 如果没有选中的，默认选第一个
-        if not self.sidebar.currentItem() and self.sidebar.count() > 0:
-            self.sidebar.setCurrentRow(0)
-            
-        # 更新详情面板（如果当前有选中的）
-        if self.sidebar.currentItem():
-            self.on_disk_selected(self.sidebar.currentItem())
+    def on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.DoubleClick:
+            self.showNormal()
+            self.activateWindow()
+            self.raise_()
+        elif reason == QSystemTrayIcon.Trigger:
+            self._refresh_tray_menu()
+            if self.isHidden():
+                # Single click: just refresh tooltip/menu; do not toggle the window.
+                pass
+
+    def show_notification(self, title, message):
+        logging.debug("NOTIFICATION: %s - %s", title, message)
+        tray = getattr(self, "tray_icon", None)
+        if tray is not None:
+            try:
+                tray.showMessage(title, message, QSystemTrayIcon.Information, 8000)
+                return
+            except Exception:
+                pass
+        self.set_status("%s：%s" % (title, message))
+
 
     def _refresh_slot_list(self):
         """槽位记录变化后刷新侧栏（只传真实磁盘行，槽位行由 monitor 重新计算）。"""
@@ -1685,11 +1001,13 @@ class MainWindow(QMainWindow):
     def on_interval_changed(self, value):
         minutes = value
         if minutes < 60:
-            text = f"{minutes}分钟"
+            text = f"{minutes}分钟（会打扰已转起来的硬盘）"
         else:
             hours = minutes / 60
             text = f"{hours:.1f}小时"
         self.interval_label.setText(f"SMART 检测频率: {text}/次")
+        warning = smart_interval_warning(minutes)
+        self.interval_label.setToolTip(warning)
         
     def on_interval_set(self):
         if not self.current_disk_serial or not getattr(self, "current_disk_managed", False):
@@ -1699,10 +1017,16 @@ class MainWindow(QMainWindow):
         seconds = minutes * 60
         logging.info(f"Setting interval for {self.current_disk_serial} to {seconds}s")
         self.config_manager.set_disk_interval(self.current_disk_serial, seconds)
-        
-        # Notify user (optional, or just update label color to confirm)
-        self.interval_label.setStyleSheet("color: #9147ff; font-size: 13px; font-weight: bold;")
-        # Reset style after a delay? For now just leave it green.
+
+        warning = smart_interval_warning(minutes)
+        if warning:
+            self.interval_label.setStyleSheet(
+                "color: #ffcc66; font-size: 13px; font-weight: bold;")
+            self.interval_label.setToolTip(warning)
+            QMessageBox.warning(self, "SMART 间隔较短", warning)
+        else:
+            self.interval_label.setStyleSheet("color: #9147ff; font-size: 13px; font-weight: bold;")
+            self.interval_label.setToolTip("")
 
     def on_sleep_timer_changed(self, value):
         if value == 0:
@@ -1725,45 +1049,31 @@ class MainWindow(QMainWindow):
             self.monitor_service.reset_idle_timer(
                 self.current_disk_serial, disk_index=self.current_disk_index
             )
+            sleeping = self.current_disk_serial in getattr(
+                self.monitor_service, "sleeping_disks", set())
+        else:
+            sleeping = False
+
+        # Best-effort hardware timer (ATA IDLE 0xE3). Never send it to a
+        # disk already in SLEEP; software idle detection remains the fallback.
+        if not sleeping and getattr(self, "current_disk_managed", False):
+            try:
+                cached = list(getattr(self.monitor_service, "cached_disks", []) or [])
+                pnp_id = ""
+                disk = next((d for d in cached if getattr(d, "index", None) == self.current_disk_index), None)
+                if disk is not None:
+                    pnp_id = getattr(disk, "pnp_id", "") or ""
+                ok, msg = DeviceManager.set_standby_timer(
+                    self.current_disk_index, minutes,
+                    model=getattr(self, "current_disk_model", None),
+                    serial=self.current_disk_serial,
+                    pnp_id=pnp_id, cached_disks=cached)
+                logging.info("硬件待机定时器: ok=%s %s", ok, msg)
+            except Exception as exc:
+                logging.warning("设置硬件待机定时器失败（将仅使用软件空闲检测）: %s", exc)
 
         self.sleep_timer_label.setStyleSheet("color: #9147ff; font-size: 13px; font-weight: bold;")
     @Slot()
-    def on_refresh_clicked(self):
-        """Read-only refresh of allow-listed disks; never restart hardware nodes."""
-        if self._eject_active is not None or self.monitor_service.eject_quarantine:
-            QMessageBox.warning(self, "不能刷新", "弹出事务或隔离状态尚未解除。")
-            return
-        self._hardware_refresh_active = True
-        self.refresh_btn.setText("正在刷新硬盘状态...")
-        self.refresh_btn.setEnabled(False)
-        def worker():
-            try:
-                outcome = self.monitor_service.check_all_smart(force=True) or {}
-                self._refresh_done_signal.emit({'ok': True, 'outcome': outcome})
-            except Exception as exc:
-                logging.exception('白名单设备刷新失败')
-                self._refresh_done_signal.emit({'ok': False, 'error': str(exc)})
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_refresh_done(self, result):
-        self._hardware_refresh_active = False
-        self.refresh_btn.setText("刷新硬盘状态")
-        self.refresh_btn.setEnabled(True)
-        if result.get('ok'):
-            outcome = result.get('outcome') or {}
-            if outcome.get('busy'):
-                # 后台扫描超过等待上限（通常是有盘位无响应/未就绪，单轮很慢）
-                self.status_label.setText('后台正在检测，本次刷新未执行')
-                QMessageBox.information(
-                    self, '刷新未执行',
-                    "后台正在检测其它硬盘（通常是有盘位无响应/未就绪，单轮会慢一些）。\n"
-                    "本次刷新已跳过，请稍后重试。\n\n"
-                    "提示：侧栏里显示「无介质/未就绪」或「读取失败（N 分后重试）」的盘位"
-                    "正在自动退避重试，不会卡住界面。")
-            else:
-                self.status_label.setText('已刷新管理硬盘的状态')
-        else:
-            QMessageBox.warning(self, '刷新失败', result.get('error', '未知错误'))
 
     def on_reactivate_clicked(self, slot_id=None, slot_row=None):
         """让 Windows 重新枚举被安全弹出卸载的盘位。
@@ -1980,7 +1290,9 @@ class MainWindow(QMainWindow):
     def on_spindown_patch_changed(self, state):
         enabled = (state == Qt.Checked)
         self.config_manager.set_safe_remove_spindown(enabled)
-        self.spindown_patcher.enabled = enabled
+        patcher = getattr(self, "spindown_patcher", None)
+        if patcher is not None:
+            patcher.enabled = enabled
         if enabled:
             self.config_manager.set_autostart(True)
             self.autostart_checkbox.setChecked(True)
@@ -2060,16 +1372,17 @@ class MainWindow(QMainWindow):
                     return True, 0
 
                 elif msg.message == WM_DEVICECHANGE:
-                    # TRUE allows removal; BCAST_QUERY_DENY defers the request
-                    # until the shared offline/SLEEP/eject transaction can run.
-                    # 设备到达/移除/树变化 → 去抖后立即重扫（v1.3.89 热插拔即时发现）。
-                    # 只加副作用：返回值语义保持原样（QUERYREMOVE 必须返回 1 才允许移除）。
+                    # Hook first: QUERYREMOVE may return BCAST_QUERY_DENY so
+                    # the in-app transaction can flush, offline, then SLEEP.
+                    # Arrival/removal still debounce-rescans as before.
                     try:
                         if self.device_change_needs_rescan(msg.wParam):
                             self._schedule_device_rescan(msg.wParam)
                     except Exception as e:
                         logging.warning(f"处理设备变化事件失败: {e}")
-                    return super().nativeEvent(eventType, message)
+                    patcher = getattr(self, "spindown_patcher", None)
+                    reply = native_devicechange_reply(patcher, msg.wParam, msg.lParam)
+                    return True, reply
         except Exception as e:
             logging.error(f"nativeEvent error: {e}")
 
@@ -2138,200 +1451,7 @@ class MainWindow(QMainWindow):
             event_type="系统休眠" if is_system_sleep else "关机"
         )
 
-    def on_disk_selected(self, item):
-        if not item:
-            self.spin_down_button.setEnabled(False)
-            self.eject_button.setEnabled(False)
-            self.current_disk_managed = False
-            return
-        
-        disk = item.data(Qt.UserRole) or {}
-        if disk.get("slot_summary"):
-            self.title_label.setText(f"历史槽位 · {disk.get('hidden_count', 0)} 个")
-            self.status_label.setText("点击列表中的「查看」打开历史槽位，可恢复或清除记录")
-            self.spin_down_button.setEnabled(False)
-            self.eject_button.setEnabled(False)
-            self.current_disk_managed = False
-            return
-        from src.core.disk_whitelist import is_external_disk
-        is_managed = (is_external_disk(disk) and
-                      disk.get("managed_id") in self.config_manager.get_managed_disk_whitelist())
 
-        if disk.get("slot_missing"):
-            # 槽位行：不读 SMART、不能弹出/休眠，只提供"重新识别此盘位"
-            self.title_label.setText(
-                f"槽位（未识别） · 上次 {disk.get('model') or '未知硬盘'}")
-            self.spin_down_button.setText("深度休眠")
-            self.spin_down_button.setEnabled(False)
-            self.eject_button.setEnabled(False)
-            self.eject_button.setToolTip("该槽位当前未识别到硬盘")
-            self.current_disk_index = None
-            self.current_disk_serial = disk.get("serial") or ""
-            self.current_disk_model = disk.get("model") or ""
-            self.current_disk_managed = is_managed
-            self.interval_slider.setEnabled(False)
-            self.sleep_timer_slider.setEnabled(False)
-            details = [
-                ("槽位身份", disk.get("slot_id") or ""),
-                ("上次硬盘", disk.get("model") or "未知"),
-                ("上次真实序列号", disk.get("slot_ata_serial") or "未知"),
-                ("当前状态", disk.get("status") or "槽位未识别"),
-            ]
-            self.summary_table.setRowCount(len(details))
-            for row, (key, value) in enumerate(details):
-                self.summary_table.setItem(row, 0, QTableWidgetItem(str(key)))
-                self.summary_table.setItem(row, 1, QTableWidgetItem(str(value)))
-            self.advice_text.setText(
-                "这个槽位当前没有被系统识别（通常是上次「安全弹出」卸载了盘位节点，"
-                "或者槽位里没有插盘）。\n\n"
-                "请点击右上方的「重新识别此盘位」让 Windows 重新枚举它；"
-                "如果仍不出现，请确认：① 盘已插到底、槽位指示灯亮；"
-                "② 硬盘柜电源与 USB 线正常；③ 再点一次，或重启硬盘柜电源。")
-            return
-
-        self.title_label.setText(disk.get("model", "未知型号"))
-        
-        status = disk.get("status", "")
-        is_removable = disk.get("is_removable", False)
-        
-        if status == "Sleeping":
-            self.spin_down_button.setText("唤醒并解除黑名单")
-            self.spin_down_button.setEnabled(is_managed)
-        else:
-            self.spin_down_button.setText("深度休眠")
-            self.spin_down_button.setEnabled(is_managed)
-
-        # 弹出按钮只按“是否外置/移动设备”判断，不依赖休眠状态：
-        # 软件对休眠状态的识别可能滞后，休眠中的移动盘也应允许直接弹出。
-        if is_external_disk(disk) and is_managed:
-            self.eject_button.setEnabled(True)
-            self.eject_button.setToolTip("安全弹出并停止该外置硬盘（休眠中的硬盘也可直接弹出）")
-        else:
-            self.eject_button.setEnabled(False)
-            self.eject_button.setToolTip("请先将硬盘加入管理白名单" if not is_managed else "内置硬盘不支持安全弹出")
-            
-        self.current_disk_index = disk.get("index")
-        self.current_disk_serial = disk.get("serial")
-        self.current_disk_model = disk.get("model")
-        self.current_disk_managed = is_managed
-        self.interval_slider.setEnabled(is_managed)
-        self.sleep_timer_slider.setEnabled(is_managed)
-
-        # Load interval config
-        interval_sec = self.config_manager.get_disk_interval(self.current_disk_serial)
-        mins = max(5, interval_sec // 60) # Ensure min 5
-        self.interval_slider.blockSignals(True)
-        self.interval_slider.setValue(mins)
-        self.interval_slider.blockSignals(False)
-        self.on_interval_changed(mins)
-        
-        # Reset label style
-        self.interval_label.setStyleSheet("color: #aaaaaa; font-size: 13px;")
-
-        # Load sleep timer config
-        sleep_mins = self.config_manager.get_sleep_timer(self.current_disk_serial)
-        self.sleep_timer_slider.blockSignals(True)
-        self.sleep_timer_slider.setValue(sleep_mins)
-        self.sleep_timer_slider.blockSignals(False)
-        self.on_sleep_timer_changed(sleep_mins)
-        self.sleep_timer_label.setStyleSheet("color: #aaaaaa; font-size: 13px;")
-
-        # Check if we should recommend higher frequency
-        status = disk.get("status", "Healthy")
-        if status != "Healthy" and mins > 60:
-            self.interval_label.setText(self.interval_label.text() + " (建议调高频率)")
-            self.interval_label.setStyleSheet("color: #ff9900; font-size: 13px; font-weight: bold;")
-        
-        # 1. Update Summary Table
-        summary_details = [
-            ("设备索引", str(disk.get("index", ""))),
-            ("序列号", disk.get("serial", "")),
-            ("当前状态", disk.get("status", "")),
-            ("温度", disk.get("temp", "")),
-            ("通电时间", f"{disk.get('power_on_hours', '0')} 小时"),
-        ]
-        
-        # 显示接口信息，方便调试
-        summary_details.append(("接口类型", disk.get("interface", "Unknown")))
-        summary_details.append(("设备类型", "外置/移动设备" if disk.get("is_removable") else "内置硬盘"))
-
-        # Conditionally add fields if they are present (not None)
-        reallocated = disk.get("reallocated")
-        if reallocated is not None:
-             summary_details.append(("重映射扇区 (05)", str(reallocated)))
-             
-        pending = disk.get("pending")
-        if pending is not None:
-             summary_details.append(("待处理扇区 (C5)", str(pending)))
-             
-        ssd_life = disk.get("ssd_life_left")
-        if ssd_life is not None:
-             summary_details.append(("SSD 剩余寿命", f"{ssd_life}%"))
-             
-        total_writes = disk.get("total_writes_gb")
-        if total_writes is not None:
-             summary_details.append(("累计写入量", f"{total_writes} GB"))
-
-        self.summary_table.setRowCount(len(summary_details))
-        for row, (key, value) in enumerate(summary_details):
-            key_item = QTableWidgetItem(key)
-            val_item = QTableWidgetItem(value)
-            
-            if key == "当前状态":
-                if value == "Healthy": val_item.setForeground(QColor("#76b900")) # Reverted to Green
-                elif value == "Warning": val_item.setForeground(QColor("#ffaa00"))
-                elif "Failed" in value or "Error" in value: val_item.setForeground(QColor("#ffaa00")) # Changed from Red to Orange-Yellow
-            
-            self.summary_table.setItem(row, 0, key_item)
-            self.summary_table.setItem(row, 1, val_item)
-
-        # 2. Update Detailed SMART Table
-        attributes = disk.get("attributes", [])
-        analysis_map = disk.get("attributes_analysis", {})  # Get the new analysis map
-        self.table.setRowCount(len(attributes))
-        
-        if not attributes:
-            self.advice_card.hide()
-        else:
-            self.advice_card.show()
-            for row, attr in enumerate(attributes):
-                attr_id = attr.get("id", "")
-                self.table.setItem(row, 0, QTableWidgetItem(attr_id))
-                self.table.setItem(row, 1, QTableWidgetItem(attr.get("name", "")))
-                self.table.setItem(row, 2, QTableWidgetItem(attr.get("name_cn", "")))
-                self.table.setItem(row, 3, QTableWidgetItem(attr.get("value", "")))
-                self.table.setItem(row, 4, QTableWidgetItem(attr.get("worst", "")))
-                
-                # Use analysis for the last column or tooltip
-                analysis = analysis_map.get(attr_id, {})
-                interpretation = analysis.get("interpretation", "")
-                raw_data = attr.get("raw", "")
-                
-                raw_item = QTableWidgetItem(raw_data)
-                if interpretation:
-                    raw_item.setToolTip(f"分析: {interpretation}")
-                self.table.setItem(row, 5, raw_item)
-
-                # Set background color based on status if analysis is critical
-                if "警告" in interpretation or "严重" in interpretation:
-                    for col in range(6):
-                        item = self.table.item(row, col)
-                        if item:
-                            item.setBackground(QColor(60, 40, 100))  # Dark Purple background for dark theme
-                elif "增量" in interpretation or "增加" in interpretation:
-                    for col in range(6):
-                        item = self.table.item(row, col)
-                        if item:
-                            item.setBackground(QColor(230, 242, 255))  # Light blue
-
-        # 3. Update Health Advice Text
-        advice = disk.get("health_advice", "状态良好。")
-        self.advice_text.setText(advice)
-
-        # 4. Update Interval Slider Visibility
-        self.interval_container.show()
-        self.interval_slider.show()
- 
     def on_spin_down_clicked(self):
         if self._eject_active is not None or self.monitor_service.eject_quarantine:
             return
@@ -2375,10 +1495,24 @@ class MainWindow(QMainWindow):
     def _spin_down_and_verify_thread(self, disk_index, model, serial):
         result = {}
         try:
-            with self.monitor_service.scan_lock:
+            cached = list(getattr(self.monitor_service, "cached_disks", []) or [])
+            disk = next((d for d in cached if getattr(d, "index", None) == disk_index), None)
+            pnp_id = getattr(disk, "pnp_id", "") if disk is not None else ""
+            gate = getattr(self.monitor_service, "disk_gate", None)
+            held = False
+            if gate is not None:
+                held = gate.acquire(disk_index, "sleep", timeout=30)
+                if not held:
+                    raise RuntimeError("该磁盘正在弹出或检测，取消休眠操作")
+            try:
                 if self.monitor_service.removal_pending.is_set():
                     raise RuntimeError("正在执行安全弹出，取消休眠操作")
-                success, message = DeviceManager.spin_down_disk(disk_index, model=model, serial=serial)
+                success, message = DeviceManager.spin_down_disk(
+                    disk_index, model=model, serial=serial, pnp_id=pnp_id,
+                    cached_disks=cached)
+            finally:
+                if held:
+                    gate.release(disk_index)
             result = {"success": success, "message": message, "serial": serial}
         except Exception as e:
             result = {"success": False, "message": str(e), "serial": serial}
@@ -2603,7 +1737,11 @@ class MainWindow(QMainWindow):
                          if d.index == disk_index and d.serial_number == serial), None)
             if (disk is None or not is_external_disk(disk) or
                     disk_id(disk) not in self.config_manager.get_managed_disk_whitelist() or
-                    not DeviceManager.is_managed_disk(disk_index)):
+                    not DeviceManager.is_managed_disk(
+                        disk_index,
+                        cached_disks=self.monitor_service.cached_disks,
+                        expected_serial=serial,
+                        expected_pnp=getattr(disk, "pnp_id", None))):
                 raise RuntimeError("硬盘已不在当前管理白名单中，取消唤醒")
             from src.hal.asm_commander import ASMCommander
 
@@ -2686,55 +1824,7 @@ class MainWindow(QMainWindow):
             daemon=True,
         ).start()
 
-    def setup_tray(self):
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            logging.error("错误: 系统托盘不可用")
-            return
 
-        self.tray_icon = QSystemTrayIcon(self)
-        
-        # Use custom icon if available, otherwise fallback to system icon
-        icon_path = os.path.join("assets", "icon.png")
-        if os.path.exists(icon_path):
-            icon = QIcon(icon_path)
-        else:
-            icon = self.style().standardIcon(QStyle.SP_DriveHDIcon)
-            
-        self.tray_icon.setIcon(icon)
-        self.tray_icon.setToolTip("疾风知硬盘柜管理程序")
-        self.tray_icon.activated.connect(self.on_tray_activated)
-
-        show_action = QAction("显示主界面", self)
-        quit_action = QAction("退出程序", self)
-        
-        show_action.triggered.connect(self.showNormal)
-        quit_action.triggered.connect(self.quit_app)
-        
-        tray_menu = QMenu()
-        tray_menu.addAction(show_action)
-        tray_menu.addSeparator()
-        tray_menu.addAction(quit_action)
-        
-        self.tray_icon.setContextMenu(tray_menu)
-        self.tray_icon.show()
-        
-        logging.info("系统托盘图标已初始化")
-
-    def on_tray_activated(self, reason):
-        if reason == QSystemTrayIcon.DoubleClick:
-            self.showNormal()
-            self.activateWindow()
-            self.raise_()
-
-    def show_notification(self, title, message):
-        # This might be called from a background thread
-        # Use QMessageBox for critical errors that need immediate attention
-        logging.info(f"NOTIFICATION: {title} - {message}")
-        self.tray_icon.showMessage(title, message, QSystemTrayIcon.Warning, 10000)
-        
-        # If it's very critical, we can show a blocking dialog (needs to be thread-safe)
-        # For simplicity, we use the tray message first.
-        
     def quit_app(self):
         logging.info("正在退出应用程序...")
         if hasattr(self, 'monitor_service'):
@@ -2750,3 +1840,4 @@ class MainWindow(QMainWindow):
         if tray is not None and tray.isVisible():
             self.hide()
             event.ignore()
+

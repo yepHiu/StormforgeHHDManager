@@ -2,13 +2,15 @@ import time
 import threading
 import logging
 from src.core.device_manager import DeviceManager
-from src.core.device_renamer import DeviceRenamer
 from src.hal.asm_commander import ASMCommander
 from src.utils.smart_parser import SmartParser
 from src.core.event_log_monitor import EventLogMonitor
 from src.core.history_manager import HistoryManager
 from src.core.config_manager import ConfigManager
 from src.core.disk_whitelist import disk_id
+from src.core.disk_action_gate import DiskActionGate
+from src.core.disk_identity import is_managed_from_cache, validate_target_handle
+from src.core.io_counters import get_disk_io_snapshot, io_activity_changed
 
 def _probe_state(monitor):
     """失败退避表（模块级：兼容用 SimpleNamespace 构造 monitor 的 unbound 调用）。"""
@@ -133,10 +135,13 @@ class MonitorService(threading.Thread):
         except Exception:
             self.device_inventory_interval = 120
         self.scan_lock = threading.RLock()
+        self.disk_gate = DiskActionGate()
         self.removal_pending = threading.Event()
+        self._smart_cancel = threading.Event()
+        self.callback_smart_progress = None
         self.eject_quarantine = set(self.config_manager.config.get("eject_quarantine", []))
 
-        self._idle_tracker = {}  # {disk_index: {last_r, last_w, idle_since_ts, timeout_mins}}
+        self._idle_tracker = {}  # {disk_index: {serial, last_io, idle_since, timeout}}
         self._idle_last_check = 0
 
         # 盘位指纹 {(index): (pnp_id, serial, model)}：识别"同一盘位换了盘"。
@@ -166,7 +171,11 @@ class MonitorService(threading.Thread):
 
     def run(self):
         logging.info("监控服务已启动...")
-        # Initial scan immediately
+        # Show inventory first (no SMART/ATA), then fill health asynchronously.
+        try:
+            self.rescan_devices(reason="startup-inventory")
+        except Exception:
+            logging.exception("启动时枚举磁盘失败")
         self.check_all_smart(force=True)
         self.check_event_logs()
         self.last_event_check = time.time()
@@ -191,7 +200,7 @@ class MonitorService(threading.Thread):
             # 2. Check SMART (Per-disk interval)
             self.check_disks_schedule()
 
-            # 3. Check idle timers (software-based, reads perf counters)
+            # 3. Check idle timers (software-based, requires I/O counter proof)
             if current_time - self._idle_last_check >= 10:
                 self._check_idle_timers()
                 self._idle_last_check = current_time
@@ -280,21 +289,36 @@ class MonitorService(threading.Thread):
             # 槽位清单：学习在位槽位 + 按白名单补种被卸载的槽位（界面按槽位显示）
             self._learn_slots(self.cached_disks)
         else:
-            logging.info(f"复用物理磁盘缓存: {len(self.cached_disks)} 个设备")
+            logging.debug(f"复用物理磁盘缓存: {len(self.cached_disks)} 个设备")
 
         return self._filter_excluded_disks(self.cached_disks)
 
+    def request_cancel_smart(self):
+        """Cooperatively cancel the remainder of a SMART pass (fail closed, no extra ATA)."""
+        ev = getattr(self, "_smart_cancel", None)
+        if ev is None:
+            self._smart_cancel = threading.Event()
+            ev = self._smart_cancel
+        ev.set()
+
     def check_all_smart(self, force=False, target_disks=None):
+        ev = getattr(self, "_smart_cancel", None)
+        if ev is None:
+            self._smart_cancel = threading.Event()
+            ev = self._smart_cancel
+        ev.clear()
         if self.removal_pending.is_set():
             return {"skipped": "removal_pending"}
         if force:
             # 手动刷新：标脏让定时调度让路，避免"扫描一个接一个，手动永远排不上"
             self._manual_refresh_pending = True
         try:
+            # Serialize SMART *passes* (manual refresh must time out instead of
+            # hanging). Eject of another disk uses disk_gate, not scan_lock, so
+            # a long SMART pass does not block it. Same-disk SLEEP/SMART still
+            # contend on disk_gate.
             if not self.scan_lock.acquire(blocking=False):
                 if force:
-                    # 手动刷新必须限时等待：遇到无响应盘时一轮扫描可能几十秒，
-                    # 无限等锁会让「刷新硬盘状态」按钮一直停在"正在刷新..."（实测卡住）。
                     logging.info("手动刷新：等待后台扫描释放锁（最多 %s 秒）...",
                                  self.MANUAL_REFRESH_LOCK_TIMEOUT)
                     if not self.scan_lock.acquire(timeout=self.MANUAL_REFRESH_LOCK_TIMEOUT):
@@ -307,12 +331,15 @@ class MonitorService(threading.Thread):
                 self._check_all_smart_impl(force, target_disks)
             finally:
                 self.scan_lock.release()
+            if getattr(self, '_smart_cancel', None) and self._smart_cancel.is_set():
+                return {"ok": True, "skipped": "cancelled"}
             return {"ok": True, "skipped": None}
         finally:
             if force:
                 self._manual_refresh_pending = False
 
     def _check_all_smart_impl(self, force=False, target_disks=None):
+        from src.core.device_renamer import DeviceRenamer  # noqa: F401 — used in rename branches
         logging.info("执行 SMART 健康检测...")
         if self.shutdown_mode:
             logging.info("关机静默模式下跳过 SMART 健康检测")
@@ -347,14 +374,36 @@ class MonitorService(threading.Thread):
                     "reallocated": "N/A", "pending": "N/A", "attributes": []
                 })
         
+        managed_targets = [
+            d for d in disks
+            if disk_id(d) and disk_id(d) in whitelist
+            and getattr(d, "serial_number", None) not in self.ejected_disks
+        ]
+        processed = 0
+        total_targets = len(managed_targets)
         for disk in disks:
-            if self.removal_pending.is_set():
+            if self.removal_pending.is_set() or getattr(self, '_smart_cancel', None) and self._smart_cancel.is_set():
+                if getattr(self, '_smart_cancel', None) and self._smart_cancel.is_set():
+                    logging.info("用户取消了剩余的健康检测")
                 break
             if self.is_eject_blocked(disk):
                 continue
             managed_id = disk_id(disk)
             if not managed_id or managed_id not in whitelist:
                 continue
+            processed += 1
+            hook = getattr(self, "callback_smart_progress", None)
+            if hook:
+                try:
+                    hook({
+                        "index": disk.index, "serial": disk.serial_number,
+                        "model": disk.model, "done": processed, "total": total_targets,
+                    })
+                except Exception:
+                    pass
+            if getattr(self, '_smart_cancel', None) and self._smart_cancel.is_set():
+                logging.info("用户取消了剩余的健康检测")
+                break
             if self.shutdown_mode:
                 logging.info("检测过程中收到关机静默请求，提前结束本轮 SMART 检测")
                 break
@@ -469,6 +518,10 @@ class MonitorService(threading.Thread):
                 "attributes": [] # Full list of SMART attributes
             }
 
+            gate = getattr(self, "disk_gate", None)
+            if gate is not None and not gate.acquire(disk.index, "smart", timeout=0):
+                logging.info("磁盘 %s 正在弹出或停转，跳过本次 SMART", disk.index)
+                continue
             try:
                 with ASMCommander(disk.index, model_hint=disk.model, serial_hint=disk.serial_number) as cmd:
                     attributes = []
@@ -489,6 +542,7 @@ class MonitorService(threading.Thread):
                                 # 自动重命名逻辑
                                 try:
                                     if disk.pnp_id and real_model and real_model != "Unknown":
+                                        from src.core.device_renamer import DeviceRenamer
                                         current_friendly = DeviceRenamer.get_friendly_name(disk.pnp_id)
                                         if DeviceRenamer.should_rename(current_friendly, real_model):
                                             logging.info(f"检测到 NVMe 设备名需更新: '{current_friendly}' -> '{real_model}'")
@@ -668,6 +722,10 @@ class MonitorService(threading.Thread):
             except Exception as e:
                 logging.error(f"检测硬盘 {disk.index} 时发生异常: {e}", exc_info=True)
                 disk_info["status"] = "Error"
+            finally:
+                gate = getattr(self, "disk_gate", None)
+                if gate is not None:
+                    gate.release(disk.index)
 
             ui_data.append(disk_info)
 
@@ -1558,7 +1616,7 @@ class MonitorService(threading.Thread):
                     ", ".join(healed) or "-",
                     [getattr(d, "index", None) for d in missing] or "-")
             else:
-                logging.info("[Rescan] reason=%s 设备清单无变化（%d 个）", reason, len(after))
+                logging.debug("[Rescan] reason=%s 设备清单无变化（%d 个）", reason, len(after))
             self.last_ui_data = rows
             if self.callback_update_ui:
                 self.callback_update_ui(rows)
@@ -1587,15 +1645,19 @@ class MonitorService(threading.Thread):
     def _check_idle_timers(self):
         if self.removal_pending.is_set():
             return
-        with self.scan_lock:
-            if not self.removal_pending.is_set():
-                self._check_idle_timers_locked()
+        # Inventory uses scan_lock internally; SLEEP is serialized per disk by disk_gate.
+        self._check_idle_timers_locked()
 
     def _check_idle_timers_locked(self):
-        """简单倒计时——超时后触发休眠（等同于点击立即休眠按钮）"""
+        """Auto-sleep only after proven I/O idle. Default timeout 0 = never.
+
+        If performance counters cannot be read, fail closed (do not SLEEP).
+        A disk with recent I/O is never put to sleep.
+        """
         try:
             disks = self._get_cached_or_scan_disks(force=False)
             now = time.time()
+            allowed = self.config_manager.get_managed_disk_whitelist()
 
             for disk in disks:
                 idx = disk.index
@@ -1604,7 +1666,7 @@ class MonitorService(threading.Thread):
                 if self.removal_pending.is_set():
                     return
                 if (self.is_eject_blocked(disk) or
-                        disk_id(disk) not in self.config_manager.get_managed_disk_whitelist() or
+                        disk_id(disk) not in allowed or
                         serial in self.sleeping_disks or serial in self.ejected_disks):
                     self._idle_tracker.pop(idx, None)
                     continue
@@ -1614,53 +1676,96 @@ class MonitorService(threading.Thread):
                     self._idle_tracker.pop(idx, None)
                     continue
 
+                snapshot = get_disk_io_snapshot(idx)
+                if snapshot is None:
+                    logging.debug(
+                        "磁盘 %s 无法读取 I/O 计数，不能证明空闲，跳过自动休眠", idx)
+                    # Do not start a wall-clock timer without proof of idle.
+                    self._idle_tracker.pop(idx, None)
+                    continue
+
                 tracker = self._idle_tracker.get(idx)
-                if tracker is None:
-                    self._idle_tracker[idx] = {"start": now, "timeout": timeout_mins}
+                if tracker is None or tracker.get("serial") != serial:
+                    self._idle_tracker[idx] = {
+                        "serial": serial,
+                        "timeout": timeout_mins,
+                        "last_io": snapshot,
+                        "idle_since": now,
+                    }
                     logging.info(
-                        f"Idle timer started: Disk {idx} -> SLEEP in {timeout_mins} min"
+                        "Idle tracker armed: Disk %s (%s) -> SLEEP after %s min of no I/O",
+                        idx, serial, timeout_mins,
                     )
                     continue
 
-                current_timeout = self.config_manager.get_sleep_timer(serial)
-                if current_timeout != tracker.get("timeout"):
-                    tracker["timeout"] = current_timeout
-                    tracker["start"] = now
+                if timeout_mins != tracker.get("timeout"):
+                    tracker["timeout"] = timeout_mins
+                    tracker["idle_since"] = now
+                    tracker["last_io"] = snapshot
+                    continue
 
-                elapsed = now - tracker["start"]
-                if elapsed >= tracker["timeout"] * 60:
-                    logging.info(
-                        f"Idle timer fired: Disk {idx}, timeout={tracker['timeout']}min, "
-                        f"elapsed={elapsed:.0f}s"
-                    )
-                    try:
-                        from src.core.device_manager import DeviceManager
-                        if not DeviceManager.is_managed_disk(idx):
-                            logging.info("自动休眠前白名单复核失败，跳过磁盘 %s", idx)
-                            self._idle_tracker.pop(idx, None)
-                            continue
-                        from src.hal.asm_commander import ASMCommander
-                        with ASMCommander(idx) as cmd:
-                            if cmd.sleep():
-                                self.mark_disk_sleeping(serial, idx)
-                                logging.info(f"Auto-sleep OK: Disk {idx}")
-                            else:
-                                logging.warning(f"Auto-sleep FAIL: Disk {idx}")
-                    except Exception as e:
-                        logging.warning(f"Auto-sleep exception: {e}")
-                    self._idle_tracker.pop(idx, None)
+                if io_activity_changed(tracker.get("last_io"), snapshot):
+                    tracker["last_io"] = snapshot
+                    tracker["idle_since"] = now
+                    logging.debug("Disk %s had I/O, idle timer reset", idx)
+                    continue
+
+                elapsed = now - tracker["idle_since"]
+                if elapsed < tracker["timeout"] * 60:
+                    continue
+
+                logging.info(
+                    "Idle timer fired: Disk %s, timeout=%smin, idle=%ss",
+                    idx, tracker["timeout"], int(elapsed),
+                )
+                self._attempt_auto_sleep(disk, allowed)
+                self._idle_tracker.pop(idx, None)
 
         except Exception as e:
             logging.debug(f"Idle timer check failed: {e}")
 
+    def _attempt_auto_sleep(self, disk, allowed):
+        """SLEEP a proven-idle, allow-listed disk after handle identity check."""
+        idx = disk.index
+        serial = disk.serial_number
+        if is_managed_from_cache(idx, self.cached_disks or [disk], allowed,
+                                 expected_serial=serial,
+                                 expected_pnp=getattr(disk, "pnp_id", None)) is None:
+            logging.info("自动休眠前白名单复核失败，跳过磁盘 %s", idx)
+            return
+        gate = getattr(self, "disk_gate", None)
+        if gate is not None and not gate.acquire(idx, "sleep", timeout=0):
+            logging.info("磁盘 %s 正忙，跳过自动休眠", idx)
+            return
+        try:
+            from src.core.device_manager import DeviceManager
+            ok, msg = DeviceManager.spin_down_disk(
+                idx, model=getattr(disk, "model", None), serial=serial,
+                pnp_id=getattr(disk, "pnp_id", None),
+                cached_disks=self.cached_disks or [disk],
+            )
+            if ok:
+                self.mark_disk_sleeping(serial, idx)
+                logging.info("Auto-sleep OK: Disk %s (%s)", idx, msg)
+            else:
+                logging.warning("Auto-sleep FAIL: Disk %s (%s)", idx, msg)
+        except Exception as e:
+            logging.warning("Auto-sleep exception: %s", e)
+        finally:
+            if gate is not None:
+                gate.release(idx)
+
     def reset_idle_timer(self, serial, disk_index=None):
-        """用户修改休眠时间或唤醒后调用——重新开始倒计时"""
+        """用户修改休眠时间或唤醒后调用——重新开始倒计时。"""
         if disk_index is not None:
             self._idle_tracker.pop(disk_index, None)
+        if not serial:
             return
+        want = "".join(str(serial).split()).upper()
         for idx, tracker in list(self._idle_tracker.items()):
-            if tracker.get("serial") == serial:
-                del self._idle_tracker[idx]
+            stored = "".join(str(tracker.get("serial") or "").split()).upper()
+            if stored and stored == want:
+                self._idle_tracker.pop(idx, None)
 
     def is_eject_blocked(self, disk):
         return (getattr(disk, "pnp_id", "") or "").upper() in self.eject_quarantine
